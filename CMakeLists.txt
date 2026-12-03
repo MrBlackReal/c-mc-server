@@ -20,7 +20,8 @@ set(GEN_OUTPUTS
   ${GEN_DIR}/packet_ids.hpp
   ${GEN_DIR}/blocks.hpp ${GEN_DIR}/blocks.cpp
   ${GEN_DIR}/registries.hpp ${GEN_DIR}/registries.cpp
-  ${GEN_DIR}/behaviour.hpp ${GEN_DIR}/behaviour.cpp)
+  ${GEN_DIR}/behaviour.hpp ${GEN_DIR}/behaviour.cpp
+  ${GEN_DIR}/entities.hpp ${GEN_DIR}/entities.cpp)
 file(GLOB DATA_FILES ${CMAKE_SOURCE_DIR}/data/*.json)
 add_custom_command(
   OUTPUT ${GEN_OUTPUTS}
@@ -30,7 +31,7 @@ add_custom_command(
 
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 list(REMOVE_ITEM SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
-add_library(cmc-core STATIC ${SOURCES} ${GEN_DIR}/blocks.cpp ${GEN_DIR}/registries.cpp ${GEN_DIR}/behaviour.cpp)
+add_library(cmc-core STATIC ${SOURCES} ${GEN_DIR}/blocks.cpp ${GEN_DIR}/registries.cpp ${GEN_DIR}/behaviour.cpp ${GEN_DIR}/entities.cpp)
 target_include_directories(cmc-core PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 target_link_libraries(cmc-core PUBLIC ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ${LZ4_LIBRARY})
 target_include_directories(cmc-core PUBLIC ${LZ4_INCLUDE_DIR})

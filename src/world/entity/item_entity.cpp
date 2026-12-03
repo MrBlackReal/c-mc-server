@@ -14,7 +14,18 @@ constexpr double kGravity = 0.04;   // ItemEntity.getDefaultGravity
 constexpr float kAirDrag = 0.98f;   // Entity.getAirDrag
 } // namespace
 
-ItemEntity::ItemEntity(int id, UUID uuid, double x, double y, double z, ItemStack item) : Entity(id, uuid, x, y, z), item(std::move(item)) {}
+ItemEntity::ItemEntity(int id, UUID uuid, double x, double y, double z, ItemStack stack) : Entity(gen::entity_type::ITEM, id, uuid, x, y, z) {
+    entityData.define(gen::entity_data::ItemEntity::DATA_ITEM, SynchedEntityData::itemStack({}));
+    entityData.build(gen::entity_data::ItemEntity::kCount, type());
+    setItem(std::move(stack));
+}
+
+void ItemEntity::setItem(ItemStack stack) {
+    item = std::move(stack);
+    entityData.setItem(gen::entity_data::ItemEntity::DATA_ITEM, item);
+}
+
+void ItemEntity::updateDataBeforeSync() { entityData.refresh(gen::entity_data::ItemEntity::DATA_ITEM, SynchedEntityData::itemStack(item)); }
 
 ItemEntity* ItemEntity::spawn(ServerLevel& level, double x, double y, double z, ItemStack item, std::mt19937& random) {
     std::uniform_real_distribution<double> d(0.0, 1.0);
@@ -34,7 +45,6 @@ void ItemEntity::tick(ServerLevel& level) {
         removed = true;
         return;
     }
-    bool wasOnFire = isOnFire();
     baseTick(level); // (Entity.tick)
     if (removed) return;
     if (pickupDelay > 0 && pickupDelay != 32767) pickupDelay--;
@@ -76,7 +86,6 @@ void ItemEntity::tick(ServerLevel& level) {
     double dvx = vx - ovx, dvy = vy - ovy, dvz = vz - ovz;
     if (dvx * dvx + dvy * dvy + dvz * dvz > 0.01) needsSync = true;
     if (age >= kLifetime) removed = true;
-    if (wasOnFire != isOnFire()) dataChanged = true;
 }
 
 namespace {
@@ -98,7 +107,7 @@ bool resists(const ItemStack& stack, std::string_view type) {
 }
 } // namespace
 
-bool ItemEntity::fireImmune() const { return resists(item, "minecraft:in_fire"); }
+bool ItemEntity::fireImmune() const { return resists(item, "minecraft:in_fire") || Entity::fireImmune(); }
 
 bool ItemEntity::hurt(ServerLevel& level, std::string_view type, float amount) {
     // isInvulnerableToBase: fire damage to fire-immune entities
@@ -140,12 +149,14 @@ void ItemEntity::mergeWithNeighbours(ServerLevel& level) {
         if (thrower != other->thrower && target != other->target) continue;
         ItemEntity* into = other->item.count < item.count ? this : other;
         ItemEntity* from = into == this ? other : this;
+        // ItemEntity.merge: the receiving entity gets a new stack, the other one shrinks in place.
         int moved = std::min(into->item.maxStackSize() - into->item.count, from->item.count);
-        into->item.grow(moved);
+        ItemStack grown = into->item;
+        grown.grow(moved);
         from->item.shrink(moved);
+        into->setItem(std::move(grown));
         into->pickupDelay = std::max(into->pickupDelay, from->pickupDelay);
         into->age = std::min(into->age, from->age);
-        into->dataChanged = true;
         if (from->item.count <= 0) from->removed = true;
         if (removed) break;
     }
@@ -153,7 +164,7 @@ void ItemEntity::mergeWithNeighbours(ServerLevel& level) {
 
 nbt::Compound ItemEntity::save() const {
     nbt::Compound t;
-    t.put("id", std::string("minecraft:item"));
+    t.put("id", std::string(type()));
     saveBase(t);
     t.put("Health", static_cast<int16_t>(health));
     t.put("Age", static_cast<int16_t>(age));
@@ -180,12 +191,5 @@ std::unique_ptr<ItemEntity> ItemEntity::load(int id, const nbt::Compound& t) {
     return e;
 }
 
-bool ItemEntity::writeEntityData(ByteWriter& out) const {
-    writeSharedFlags(out);
-    out.writeByte(8);
-    out.writeVarInt(7); // EntityDataSerializers.ITEM_STACK
-    item.write(out);
-    return true;
-}
 
 } // namespace mc

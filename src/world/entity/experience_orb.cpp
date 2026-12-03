@@ -24,6 +24,12 @@ int ExperienceOrb::experienceValue(int maxValue) {
     return 1;
 }
 
+ExperienceOrb::ExperienceOrb(int id, UUID uuid, double x, double y, double z, int value) : Entity(gen::entity_type::EXPERIENCE_ORB, id, uuid, x, y, z) {
+    entityData.define(gen::entity_data::ExperienceOrb::DATA_VALUE, SynchedEntityData::varInt(0));
+    entityData.build(gen::entity_data::ExperienceOrb::kCount, type());
+    entityData.setInt(gen::entity_data::ExperienceOrb::DATA_VALUE, value); // setValue
+}
+
 void ExperienceOrb::award(ServerLevel& level, double x, double y, double z, int amount) {
     std::mt19937& random = level.random();
     while (amount > 0) {
@@ -33,7 +39,7 @@ void ExperienceOrb::award(ServerLevel& level, double x, double y, double z, int 
         int group = std::uniform_int_distribution<int>(0, 39)(random);
         bool merged = false;
         for (ExperienceOrb* orb : level.entitiesIn<ExperienceOrb>({x - 0.5, y - 0.5, z - 0.5, x + 0.5, y + 0.5, z + 0.5})) {
-            if ((orb->id() - group) % 40 == 0 && orb->value == value) {
+            if ((orb->id() - group) % 40 == 0 && orb->value() == value) {
                 orb->count++;
                 orb->age = 0;
                 merged = true;
@@ -54,7 +60,6 @@ void ExperienceOrb::award(ServerLevel& level, double x, double y, double z, int 
             AABB allowed{orb->x - size / 2, cy - size / 2, orb->z - size / 2, orb->x + size / 2, cy + size / 2, orb->z + size / 2};
             if (auto p = findFreePosition(level, allowed, orb->x, cy, orb->z, orb->width(), h, orb->width())) {
                 orb->x = (*p)[0], orb->y = (*p)[1] - h / 2, orb->z = (*p)[2];
-                orb->sentX = orb->x, orb->sentY = orb->y, orb->sentZ = orb->z;
             }
         }
         level.addFreshEntity(std::move(orb));
@@ -70,7 +75,6 @@ bool ExperienceOrb::hurt(ServerLevel& level, std::string_view type, float amount
 }
 
 void ExperienceOrb::tick(ServerLevel& level) {
-    bool wasOnFire = isOnFire();
     baseTick(level); // (Entity.tick)
     if (removed) return;
     AABB box = boundingBox();
@@ -105,7 +109,6 @@ void ExperienceOrb::tick(ServerLevel& level) {
     vx *= friction, vy *= friction, vz *= friction;
     if (verticalCollisionBelow && fallSpeed < -kGravity) vy = -fallSpeed * 0.4;
     if (++age >= kLifetime) removed = true;
-    if (wasOnFire != isOnFire()) dataChanged = true;
 }
 
 void ExperienceOrb::followNearbyPlayer(ServerLevel& level) {
@@ -136,7 +139,7 @@ void ExperienceOrb::followNearbyPlayer(ServerLevel& level) {
 
 void ExperienceOrb::scanForMerges(ServerLevel& level) {
     for (ExperienceOrb* orb : level.entitiesIn<ExperienceOrb>(boundingBox().inflate(0.5, 0.5, 0.5))) {
-        if (orb == this || (orb->id() - id()) % 40 != 0 || orb->value != value) continue;
+        if (orb == this || (orb->id() - id()) % 40 != 0 || orb->value() != value()) continue;
         count += orb->count; // merge
         age = std::min(age, orb->age);
         orb->removed = true;
@@ -144,7 +147,7 @@ void ExperienceOrb::scanForMerges(ServerLevel& level) {
 }
 
 void ExperienceOrb::playerTouch(ServerLevel& level, ServerPlayer& player) {
-    int remaining = repairPlayerItems(level, player, value);
+    int remaining = repairPlayerItems(level, player, value());
     if (remaining > 0) player.giveExperiencePoints(remaining);
     if (--count == 0) removed = true;
 }
@@ -170,21 +173,13 @@ int ExperienceOrb::repairPlayerItems(ServerLevel& level, ServerPlayer& player, i
     return 0;
 }
 
-bool ExperienceOrb::writeEntityData(ByteWriter& out) const {
-    writeSharedFlags(out);
-    out.writeByte(8);
-    out.writeVarInt(1); // EntityDataSerializers.INT
-    out.writeVarInt(value);
-    return true;
-}
-
 nbt::Compound ExperienceOrb::save() const {
     nbt::Compound t;
-    t.put("id", std::string("minecraft:experience_orb"));
+    t.put("id", std::string(type()));
     saveBase(t);
     t.put("Health", static_cast<int16_t>(health));
     t.put("Age", static_cast<int16_t>(age));
-    t.put("Value", static_cast<int16_t>(value));
+    t.put("Value", static_cast<int16_t>(value()));
     t.put("Count", count);
     return t;
 }

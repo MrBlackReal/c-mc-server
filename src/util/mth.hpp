@@ -21,6 +21,10 @@ inline const std::vector<float>& sinTable() {
 inline float sin(double v) { return sinTable()[static_cast<size_t>(static_cast<int64_t>(v * 10430.378350470453) & 65535)]; }
 inline float cos(double v) { return sinTable()[static_cast<size_t>(static_cast<int64_t>(v * 10430.378350470453 + 16384.0) & 65535)]; }
 
+// Mth.packDegrees / unpackDegrees: an angle as a byte (256 steps per turn).
+inline int8_t packDegrees(float angle) { return static_cast<int8_t>(static_cast<int>(std::floor(angle * 256.0f / 360.0f))); }
+inline float unpackDegrees(int8_t rot) { return rot * 360 / 256.0f; }
+
 // Mth.wrapDegrees (Java's % keeps the dividend's sign, like fmod)
 inline float wrapDegrees(float angle) {
     float a = std::fmod(angle, 360.0f);

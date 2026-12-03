@@ -1,5 +1,6 @@
 #pragma once
 
+#include "server/level/entity_tracker.hpp"
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -16,11 +17,11 @@ class Packet;
 // Port of PlayerList: joining, leaving and broadcasting.
 class PlayerList {
 public:
-    // A new entity: spawn it for the players in range now (ChunkMap.addEntity -> updatePlayers).
-    void trackNewEntity(Entity& e);
+    // ChunkMap's entity tracking (non-player entities).
+    EntityTracker& entityTracker() { return entityTracker_; }
     // Light sections that changed, as ClientboundLightUpdatePacket (also before a chunk is sent).
     void broadcastLightChanges();
-    explicit PlayerList(MinecraftServer& server) : server_(server) {}
+    explicit PlayerList(MinecraftServer& server) : server_(server), entityTracker_(server) {}
 
     ServerPlayer* getPlayer(const UUID& id) const;
     ServerPlayer* getPlayerByName(std::string_view name) const;
@@ -66,19 +67,16 @@ public:
     void updateSleepingPlayerList();
 
 private:
-    bool inTrackingRange(const ServerPlayer& p, const Entity& e) const;
     void sendPlayerInfo(Connection& to, const std::vector<ServerPlayer*>& entries);
     void sendAddEntity(Connection& to, const ServerPlayer& p);
     void broadcastBlockChanges();
 
-    void trackEntities();
     void touchItems(ServerPlayer& player);
-    void sendEntitySpawn(Connection& to, const Entity& entity);
-    void sendEntityData(Connection& to, const Entity& entity);
     void broadcastEquipment(ServerPlayer& p);
     void sendEquipment(Connection& to, const ServerPlayer& p);
 
     MinecraftServer& server_;
+    EntityTracker entityTracker_;
     std::vector<std::unique_ptr<ServerPlayer>> players_;
     int activePlayers_ = 0, sleepingPlayers_ = 0; // SleepStatus
     ServerOpList ops_{"ops.json"};

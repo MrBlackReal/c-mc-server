@@ -6,7 +6,8 @@
 1. Runs the vanilla data generator (--reports) for packets/registries/blocks/item components.
 2. Starts the vanilla server in offline mode on a spare port, joins it with mcprobe and records
    the synchronised registries and tags exactly as vanilla sends them (data/vanilla_config.json).
-3. Compiles and runs tools/extractor against the jar for block/item behaviour (data/extracted.json).
+3. Compiles and runs tools/extractor against the jar for block/item behaviour, entity types and
+   SynchedEntityData ids (data/extracted.json). Its self-checks print WARNING lines.
 
 Afterwards bump kProtocolVersion / kGameVersion in src/server/minecraft_server.hpp and PROTOCOL in
 tools/mcprobe.py to the values printed at the end.
@@ -154,7 +155,7 @@ def pack_registry_elements(jar):
 
 
 def run_extractor(java, server_dir, work, version_id):
-    """data/extracted.json: block classes, per-state flags, sounds, item->block (tools/extractor)."""
+    """data/extracted.json: block classes, per-state flags, sounds, item->block, entity types (tools/extractor)."""
     jars = [os.path.join(server_dir, "versions", version_id, f"server-{version_id}.jar")]
     for dirpath, _, files in os.walk(os.path.join(server_dir, "libraries")):
         jars += [os.path.join(dirpath, f) for f in files if f.endswith(".jar")]
@@ -162,8 +163,13 @@ def run_extractor(java, server_dir, work, version_id):
     javac = os.path.join(os.path.dirname(java), "javac") if os.path.dirname(java) else "javac"
     classes = os.path.join(work, "extractor")
     subprocess.run([javac, "-nowarn", "-cp", cp, "-d", classes, os.path.join(ROOT, "tools", "extractor", "Extractor.java")], check=True)
-    subprocess.run([java, "-cp", classes + os.pathsep + cp, "Extractor", os.path.join(DATA, "extracted.json"), os.path.join(DATA, "vanilla_config.json")],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r = subprocess.run([java, "-cp", classes + os.pathsep + cp, "Extractor", os.path.join(DATA, "extracted.json"), os.path.join(DATA, "vanilla_config.json")],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        sys.exit("extractor failed:\n" + r.stderr)
+    for line in r.stderr.splitlines():  # the extractor's self-checks (vanilla logging and the JVM's Unsafe notices are noise)
+        if line.startswith("WARNING:") and "Unsafe" not in line and "consider reporting" not in line:
+            print(line)
 
 
 def main():

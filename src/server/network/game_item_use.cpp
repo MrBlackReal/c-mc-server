@@ -171,7 +171,8 @@ UseResult ServerGamePacketListener::transformBlock(const std::string& id, ItemSt
                 std::uniform_real_distribution<double> u(0.0, 1.0);
                 auto between = [&](double lo, double hi) { return lo + u(level.random()) * (hi - lo); };
                 int sx = direction::stepX(face), sy = direction::stepY(face), sz = direction::stepZ(face);
-                double hw = ItemEntity::kWidth / 2, hh = ItemEntity::kHeight / 2;
+                const gen::EntityTypeInfo& itemType = gen::kEntityTypes[gen::entity_type::ITEM];
+                double hw = itemType.width / 2.0, hh = itemType.height / 2.0;
                 double x = pos.x + 0.5 + (sx == 0 ? between(-0.25, 0.25) : sx * (0.5 + hw));
                 double y = pos.y + 0.5 + (sy == 0 ? between(-0.25, 0.25) : sy * (0.5 + hh)) - hh;
                 double z = pos.z + 0.5 + (sz == 0 ? between(-0.25, 0.25) : sz * (0.5 + hw));

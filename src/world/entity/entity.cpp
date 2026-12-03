@@ -101,6 +101,34 @@ void Entity::moveTowardsClosestSpace(ServerLevel& level, double px, double py, d
     }
 }
 
+Entity::Entity(int typeId, int id, UUID uuid, double x, double y, double z)
+    : x(x), y(y), z(z), type_(&gen::kEntityTypes[typeId]), id_(id), uuid_(uuid) {
+    namespace d = gen::entity_data::Entity;
+    using SED = SynchedEntityData;
+    entityData.define(d::DATA_SHARED_FLAGS_ID, SED::byteValue(0));
+    entityData.define(d::DATA_AIR_SUPPLY_ID, SED::varInt(300)); // getMaxAirSupply
+    entityData.define(d::DATA_CUSTOM_NAME_VISIBLE, SED::boolValue(false));
+    entityData.define(d::DATA_CUSTOM_NAME, SED::noComponent());
+    entityData.define(d::DATA_SILENT, SED::boolValue(false));
+    entityData.define(d::DATA_NO_GRAVITY, SED::boolValue(false));
+    entityData.define(d::DATA_POSE, SED::varInt(0)); // Pose.STANDING
+    entityData.define(d::DATA_TICKS_FROZEN, SED::varInt(0));
+}
+
+void Entity::setSharedFlag(int flag, bool value) {
+    auto flags = static_cast<uint8_t>(entityData.getByte(gen::entity_data::Entity::DATA_SHARED_FLAGS_ID));
+    flags = value ? flags | (1 << flag) : flags & ~(1 << flag);
+    entityData.setByte(gen::entity_data::Entity::DATA_SHARED_FLAGS_ID, static_cast<int8_t>(flags));
+}
+
+void Entity::setCustomName(std::optional<nbt::Tag> name) {
+    customName_ = std::move(name);
+    ByteWriter w; // ComponentSerialization.OPTIONAL_STREAM_CODEC
+    w.writeBool(customName_.has_value());
+    if (customName_) nbt::writeNetwork(w, *customName_);
+    entityData.set(gen::entity_data::Entity::DATA_CUSTOM_NAME, std::move(w.data()));
+}
+
 void Entity::saveBase(nbt::Compound& t) const {
     t.put("Pos", doubles({x, y, z}));
     t.put("Motion", doubles({vx, vy, vz}));
@@ -110,11 +138,17 @@ void Entity::saveBase(nbt::Compound& t) const {
     t.put("Rotation", std::move(rot));
     t.put("fall_distance", 0.0);
     t.put("Fire", static_cast<int16_t>(remainingFireTicks));
-    t.put("Air", static_cast<int16_t>(300));
+    t.put("Air", static_cast<int16_t>(airSupply()));
     t.put("OnGround", nbt::byteTag(onGround));
     t.put("Invulnerable", nbt::byteTag(false));
     t.put("PortalCooldown", 0);
     t.put("UUID", entity_nbt::uuidInts(uuid_));
+    if (customName_) t.put("CustomName", *customName_);
+    if (entityData.getBool(gen::entity_data::Entity::DATA_CUSTOM_NAME_VISIBLE)) t.put("CustomNameVisible", nbt::byteTag(true));
+    if (isSilent()) t.put("Silent", nbt::byteTag(true));
+    if (isNoGravity()) t.put("NoGravity", nbt::byteTag(true));
+    if (hasVisualFire) t.put("HasVisualFire", nbt::byteTag(true));
+    if (ticksFrozen() > 0) t.put("TicksFrozen", ticksFrozen());
 }
 
 void Entity::loadBase(const nbt::Compound& t) {
@@ -124,6 +158,14 @@ void Entity::loadBase(const nbt::Compound& t) {
         yRot = static_cast<float>(r->items[0].asDouble()), xRot = static_cast<float>(r->items[1].asDouble());
     onGround = t.getBool("OnGround");
     if (t.contains("Fire")) remainingFireTicks = t.getInt("Fire");
+    if (t.contains("Air")) setAirSupply(t.getInt("Air"));
+    needsSync = true;
+    if (const nbt::Tag* name = t.get("CustomName")) setCustomName(*name);
+    entityData.setBool(gen::entity_data::Entity::DATA_CUSTOM_NAME_VISIBLE, t.getBool("CustomNameVisible"));
+    entityData.setBool(gen::entity_data::Entity::DATA_SILENT, t.getBool("Silent"));
+    entityData.setBool(gen::entity_data::Entity::DATA_NO_GRAVITY, t.getBool("NoGravity"));
+    entityData.setInt(gen::entity_data::Entity::DATA_TICKS_FROZEN, t.getInt("TicksFrozen"));
+    hasVisualFire = t.getBool("HasVisualFire");
 }
 
 std::optional<std::array<double, 3>> Entity::findFreePosition(ServerLevel& level, const AABB& allowed, double px, double py, double pz, double sx,
@@ -268,6 +310,7 @@ void Entity::baseTick(ServerLevel& level) {
         }
     }
     if (y < level.minY() - 64) removed = true; // checkBelowWorld -> onBelowWorld
+    setSharedFlagOnFire(remainingFireTicks > 0);
     firstTick_ = false;
 }
 
@@ -328,8 +371,6 @@ void Entity::applyEffectsFromBlocks(ServerLevel& level, double fx, double fy, do
     if (wasOnFire && !isOnFire()) playSound(level, "minecraft:entity.generic.extinguish_fire", 0.7f, 1.6f + (nextFloat(r) - nextFloat(r)) * 0.4f);
     bool ignitedThisTick = remainingFireTicks > fireTicksBefore;
     if (!isOnFire() && !ignitedThisTick) remainingFireTicks = -1; // -getFireImmuneTicks()
-    if (wasOnFire != isOnFire()) dataChanged = true; // (the shared on-fire flag)
-    if (isOnFire()) everOnFire = true;
 }
 
 } // namespace mc

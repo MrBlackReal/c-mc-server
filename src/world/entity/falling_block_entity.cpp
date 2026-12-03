@@ -39,9 +39,17 @@ std::optional<BlockStateId> loadState(const nbt::Compound& c) {
 }
 } // namespace
 
+FallingBlockEntity::FallingBlockEntity(int id, UUID uuid, double x, double y, double z, BlockStateId state)
+    : Entity(gen::entity_type::FALLING_BLOCK, id, uuid, x, y, z), blockState(state) {
+    entityData.define(gen::entity_data::FallingBlockEntity::DATA_START_POS, SynchedEntityData::blockPos({0, 0, 0}));
+    entityData.build(gen::entity_data::FallingBlockEntity::kCount, type());
+}
+
 FallingBlockEntity* FallingBlockEntity::fall(ServerLevel& level, BlockPos pos, BlockStateId state) {
     BlockStateId falling = bs::hasProperty(state, "waterlogged") ? bs::setBool(state, "waterlogged", false) : state;
     auto entity = std::make_unique<FallingBlockEntity>(level.nextEntityId(), UUID::random(), pos.x + 0.5, pos.y, pos.z + 0.5, falling);
+    // setStartPos(blockPosition()) (the constructor fall() uses; loaded ones keep BlockPos.ZERO)
+    entity->entityData.set(gen::entity_data::FallingBlockEntity::DATA_START_POS, SynchedEntityData::blockPos(pos));
     // FluidState.createLegacyBlock: water stays behind a waterlogged block.
     level.setBlock(pos, bs::getBool(state, "waterlogged") ? bs::defaultState(gen::block::WATER) : bs::defaultState(gen::block::AIR));
     if (bs::isInstance(bs::blockOf(state), "AnvilBlock")) { // AnvilBlock.falling
@@ -158,7 +166,7 @@ void FallingBlockEntity::tick(ServerLevel& level) {
 
 nbt::Compound FallingBlockEntity::save() const {
     nbt::Compound t;
-    t.put("id", std::string("minecraft:falling_block"));
+    t.put("id", std::string(type()));
     saveBase(t);
     t.put("BlockState", saveState(blockState));
     t.put("Time", time);

@@ -6,7 +6,8 @@ Inputs (see README for how to refresh them for a new game version):
   data/registries.json      - static (built-in) registries (vanilla --reports)
   data/blocks.json          - blocks and block states (vanilla --reports)
   data/vanilla_config.json  - synced registries + tags as sent by vanilla (mcprobe capture)
-  data/extracted.json       - block classes, state flags, sounds, item->block (tools/extractor)
+  data/extracted.json       - block classes, state flags, sounds, item->block, entity types and
+                              SynchedEntityData ids (tools/extractor)
   data/item_components.json - default item components we use (max stack, tool, equippable)
 
 Output: src/generated/*.{hpp,cpp}
@@ -460,7 +461,108 @@ def gen_behaviour():
     write("behaviour.cpp", "\n".join(cpp))
 
 
+def gen_entities():
+    """entities.hpp/.cpp: entity types (size, attachments, tracking, default attributes), mob
+    categories and SynchedEntityData accessor ids."""
+    ex = load("extracted.json")
+    regs = load("registries.json")
+    type_ids = {k: v["protocol_id"] for k, v in regs["minecraft:entity_type"]["entries"].items()}
+    attr_ids = {k: v["protocol_id"] for k, v in regs["minecraft:attribute"]["entries"].items()}
+    categories = list(ex["mob_categories"].items())  # MobCategory order
+    category_index = {name: i for i, (name, _) in enumerate(categories)}
+    b = lambda v: "true" if v else "false"
+    f32 = lambda v: repr(float(v)) + "f"
+    hpp = ["#pragma once", "", "#include <cstdint>", "#include <span>", "#include <string_view>", "", "namespace mc::gen {",
+           "struct EntityAttributeBase { int32_t attribute; double base; }; // minecraft:attribute id, base value",
+           "struct AttachPoint { double x, y, z; };                          // unrotated, relative to the feet",
+           "struct MobCategoryInfo {",
+           "    std::string_view name;",
+           "    int32_t max;           // getMaxInstancesPerChunk (-1: no cap)",
+           "    bool friendly, persistent;",
+           "    int32_t despawnDistance, noDespawnDistance;",
+           "};",
+           "extern const std::span<const MobCategoryInfo> kMobCategories; // MobCategory order",
+           "namespace mob_category {"]
+    hpp += [f"inline constexpr int {ident(name)} = {i};" for i, (name, _) in enumerate(categories)]
+    hpp += ["} // namespace mob_category",
+            "struct EntityTypeInfo {",
+            "    int32_t id;            // minecraft:entity_type id",
+            "    std::string_view name; // minecraft:entity_type key",
+            "    int32_t category;      // index into kMobCategories",
+            "    float width, height, eyeHeight;",
+            "    bool fixed;",
+            "    // EntityAttachments (EntityDimensions.attachments): seats, where it sits on a vehicle, name tag.",
+            "    std::span<const AttachPoint> passengers, vehicles, nameTags;",
+            "    bool fireImmune, summon, serialize, spawnFar;",
+            "    int32_t trackingRange;  // EntityType.clientTrackingRange, chunks",
+            "    int32_t updateInterval; // EntityType.updateInterval, ticks (INT32_MAX: never)",
+            "    bool trackDeltas, peaceful;",
+            "    std::string_view lootTable, immuneTo; // immuneTo: a block tag",
+            "    bool hasAttributes;                   // DefaultAttributes.hasSupplier",
+            "    std::span<const EntityAttributeBase> attributes;",
+            "    const MobCategoryInfo& mobCategory() const { return kMobCategories[category]; }",
+            "};",
+            "extern const std::span<const EntityTypeInfo> kEntityTypes; // by minecraft:entity_type id",
+            "namespace entity_type { // minecraft:entity_type ids"]
+    hpp += [f"inline constexpr int {ident(name)} = {i};" for name, i in sorted(type_ids.items(), key=lambda kv: kv[1])]
+    hpp += ["} // namespace entity_type",
+            "} // namespace mc::gen", "",
+            "// SynchedEntityData accessors (EntityDataAccessor id, EntityDataSerializers id), by class and field.",
+            "namespace mc::gen::entity_data {",
+            "struct Accessor { int id; int serializer; };",
+            "namespace serializer {"]
+    for name, sid in sorted(ex["entity_data_serializers"].items(), key=lambda kv: kv[1]):
+        hpp.append(f"inline constexpr int {name} = {sid};")
+    hpp.append("} // namespace serializer")
+    # Per entity class: its own accessors, and kCount, how many values an entity of exactly that
+    # class defines (all its superclasses' accessors too).
+    counts = ex["entity_data_counts"]
+    for cls in sorted(set(ex["entity_data"]) | set(counts)):
+        fields = ex["entity_data"].get(cls, {})
+        ns = cls.replace("$", "_")
+        hpp.append(f"namespace {ns} {{")
+        for f, (aid, ser) in sorted(fields.items(), key=lambda kv: kv[1][0]):
+            hpp.append(f"inline constexpr Accessor {f}{{{aid}, {ser}}};")
+        if cls in counts:
+            hpp.append(f"inline constexpr int kCount = {counts[cls]};")
+        hpp.append(f"}} // namespace {ns}")
+    hpp += ["} // namespace mc::gen::entity_data", ""]
+
+    cpp = ['#include "generated/entities.hpp"', "", "namespace mc::gen {", "namespace {"]
+    crows = [f"    {{{cstr(name)}, {c['max']}, {b(c['friendly'])}, {b(c['persistent'])}, {c['despawn_distance']}, {c['no_despawn_distance']}}},"
+             for name, c in categories]
+    cpp += ["constexpr MobCategoryInfo categories[] = {"] + crows + ["};"]
+    rows = [None] * len(type_ids)
+    for name, t in ex["entity_types"].items():
+        i = type_ids[name]
+        spans = []
+        for kind, short in (("passenger", "p"), ("vehicle", "v"), ("name_tag", "n")):
+            points = t[kind + "_attachments"]
+            if points:
+                cpp.append(f"constexpr AttachPoint {short}{i}[] = {{" + ", ".join("{" + ", ".join(repr(float(x)) for x in pt) + "}" for pt in points) + "};")
+                spans.append(f"{short}{i}")
+            else:
+                spans.append("{}")
+        attrs = "{}"
+        if "attributes" in t:
+            parts = ", ".join(f"{{{attr_ids[a]}, {float(v)!r}}}" for a, v in t["attributes"].items())
+            cpp.append(f"constexpr EntityAttributeBase attrs{i}[] = {{{parts}}};")
+            attrs = f"attrs{i}"
+        interval = "INT32_MAX" if t["update_interval"] == 2**31 - 1 else str(t["update_interval"])
+        rows[i] = (f"    {{{i}, {cstr(name)}, {category_index[t['category']]}, {f32(t['width'])}, {f32(t['height'])}, {f32(t['eye_height'])}, "
+                   f"{b(t['fixed'])}, {spans[0]}, {spans[1]}, {spans[2]}, {b(t['fire_immune'])}, {b(t['summon'])}, "
+                   f"{b(t['serialize'])}, {b(t['spawn_far'])}, {t['tracking_range']}, {interval}, {b(t['track_deltas'])}, "
+                   f"{b(t['peaceful'])}, {cstr(t['loot_table'])}, {cstr(t['immune_to'])}, {b('attributes' in t)}, {attrs}}},")
+    assert all(rows), "missing entity type"
+    cpp += ["constexpr EntityTypeInfo types[] = {"] + rows + ["};", "} // namespace",
+            "const std::span<const MobCategoryInfo> kMobCategories{categories};",
+            "const std::span<const EntityTypeInfo> kEntityTypes{types};", "} // namespace mc::gen", ""]
+    write("entities.hpp", "\n".join(hpp))
+    write("entities.cpp", "\n".join(cpp))
+
+
 if __name__ == "__main__":
+    gen_entities()
     gen_packets()
     gen_blocks()
     gen_registries()

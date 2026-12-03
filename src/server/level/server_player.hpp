@@ -174,7 +174,6 @@ public:
     // Player.drop / createItemStackToDrop: throws `stack` from eye height in the look direction.
     ItemEntity* drop(ItemStack stack, bool thrownFromHand);
 
-    std::unordered_set<int> seenEntities; // entities this client has been sent (ChunkMap.TrackedEntity)
 
     // Last equipment sent to other players (ServerEntity.sendDirtyEntityData), by EquipmentSlot.
     std::array<ItemStack, 6> sentEquipment{};

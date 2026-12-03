@@ -215,10 +215,24 @@ class Client:
     def on_encryption_request(self, r):
         raise RuntimeError("the server wants online-mode encryption")
 
+    last_move = 0.0      # when the last move_player packet went out
+    move_flags = 1       # its on-ground / horizontal-collision flags
+
     def send(self, name, payload=b""):
         if name.startswith("move_player"):
             self.c.send(SB["client_tick_end"])  # a real client ends a tick before each move (one position per tick)
+            self.last_move = time.time()
+            self.move_flags = payload[-1]
+            if name in ("move_player_pos", "move_player_pos_rot"):
+                self.pos = struct.unpack(">ddd", payload[:24])
         self.c.send(SB[name], payload)
+
+    def remind_position(self):
+        # LocalPlayer.sendPosition: a client sends its position at least every 20 ticks
+        # (positionReminder), standing still or not. Servers rely on it: ChunkMap.move pairs
+        # the entities in chunks that arrived since.
+        if self.pos is not None and time.time() - self.last_move >= 1.0:
+            self.send("move_player_pos", struct.pack(">dddB", *self.pos, self.move_flags))
 
     def pump(self, seconds=0.0, until=None, timeout=3.0):
         deadline = time.time() + (timeout if until else seconds)
@@ -226,6 +240,7 @@ class Client:
         while time.time() < deadline:
             if until and until():
                 return True
+            self.remind_position()
             try:
                 pid, r = self.c.recv()
             except socket.timeout:

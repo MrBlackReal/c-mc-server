@@ -648,6 +648,7 @@ void ServerLevel::loadEntities(LevelChunk& chunk) {
                 else if (type == "minecraft:falling_block") entity = FallingBlockEntity::load(nextEntityId(), *c);
                 if (entity) {
                     entities_.push_back(std::move(entity));
+                    if (onEntityAdded) onEntityAdded(*entities_.back()); // (EntityCallbacks.onTrackingStart)
                     continue;
                 }
             }
@@ -680,7 +681,7 @@ void ServerLevel::unloadEntities(LevelChunk& chunk) {
     for (auto& e : entities_) {
         if (!e->removed && e->chunkPos() == chunk.pos()) {
             e->removed = true;
-            removedEntities_.push_back(e->id());
+            if (onEntityRemoved) onEntityRemoved(*e);
         }
     }
     std::erase_if(entities_, [](const auto& e) { return e->removed; });
@@ -708,7 +709,7 @@ void ServerLevel::tickEntities() {
     }
     for (auto& e : entities_) {
         if (!e->removed) continue;
-        removedEntities_.push_back(e->id());
+        if (onEntityRemoved) onEntityRemoved(*e);
         if (LevelChunk* c = getChunkIfLoaded(e->chunkPos())) c->entitiesDirty = true;
     }
     std::erase_if(entities_, [](const auto& e) { return e->removed; });
@@ -1153,7 +1154,7 @@ void ServerLevel::popResource(BlockPos pos, ItemStack stack) {
     // Block.popResource
     if (stack.isEmpty() || !gameRules().getBool(GameRules::BlockDrops)) return;
     std::uniform_real_distribution<double> d(-0.25, 0.25);
-    double x = pos.x + 0.5 + d(random_), y = pos.y + 0.5 + d(random_) - ItemEntity::kHeight / 2, z = pos.z + 0.5 + d(random_);
+    double x = pos.x + 0.5 + d(random_), y = pos.y + 0.5 + d(random_) - gen::kEntityTypes[gen::entity_type::ITEM].height / 2.0, z = pos.z + 0.5 + d(random_);
     if (ItemEntity* e = ItemEntity::spawn(*this, x, y, z, std::move(stack), random_)) e->pickupDelay = ItemEntity::kDefaultPickupDelay;
 }
 
@@ -1199,7 +1200,7 @@ void ServerLevel::dropContents(BlockPos pos, const nbt::Compound& blockEntity) {
         const nbt::Compound* c = e.asCompound();
         auto stack = c ? item_nbt::read(*c) : std::nullopt;
         if (!stack) continue;
-        double size = ItemEntity::kWidth, range = 1.0 - size;
+        double size = gen::kEntityTypes[gen::entity_type::ITEM].width, range = 1.0 - size;
         double x = pos.x + u(random_) * range + size / 2, y = pos.y + u(random_) * range, z = pos.z + u(random_) * range + size / 2;
         while (!stack->isEmpty()) {
             ItemStack part = stack->split(std::uniform_int_distribution<int>(10, 30)(random_));

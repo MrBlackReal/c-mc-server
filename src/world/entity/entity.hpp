@@ -2,14 +2,15 @@
 
 #include <array>
 #include <optional>
-
-#include <optional>
 #include <string_view>
 
+#include "generated/entities.hpp"
 #include "nbt/tag.hpp"
 #include "util/uuid.hpp"
+#include "world/entity/synched_entity_data.hpp"
 #include "world/level/chunk/level_chunk.hpp"
 #include "world/phys/aabb.hpp"
+#include "world/phys/vec3.hpp"
 
 namespace mc {
 
@@ -20,26 +21,35 @@ class ServerLevel;
 // to track them for clients.
 class Entity {
 public:
-    Entity(int id, UUID uuid, double x, double y, double z) : x(x), y(y), z(z), sentX(x), sentY(y), sentZ(z), id_(id), uuid_(uuid) {}
+    // `typeId`: the minecraft:entity_type id (gen::entity_type::...).
+    // Defines Entity's synched data; each subclass constructor defines its own after it, and the
+    // concrete class finishes with entityData.build(gen::entity_data::<Class>::kCount).
+    Entity(int typeId, int id, UUID uuid, double x, double y, double z);
     virtual ~Entity() = default;
 
-    virtual std::string_view type() const = 0; // minecraft:entity_type id
-    virtual double width() const = 0;
-    virtual double height() const = 0;
+    // The EntityType: size, tracking, default attributes, ...
+    const gen::EntityTypeInfo& entityType() const { return *type_; }
+    std::string_view type() const { return type_->name; } // minecraft:entity_type key
+    // Entity.getBbWidth / getBbHeight (EntityType.getDimensions; nothing scales them yet).
+    float width() const { return type_->width; }
+    float height() const { return type_->height; }
     virtual void tick(ServerLevel& level) = 0;
     // Entity.saveWithoutId plus the type's own fields, with "id".
     virtual nbt::Compound save() const = 0;
     // ClientboundAddEntityPacket's data field (block state of a falling block, ...).
     virtual int spawnData() const { return 0; }
-    // SynchedEntityData entries clients need beyond the defaults, as written in
-    // ClientboundSetEntityDataPacket (without the 0xff terminator). Returns false if none.
-    virtual bool writeEntityData(ByteWriter& /*out*/) const { return false; }
-    // EntityType.clientTrackingRange, in chunks.
-    virtual int trackingRange() const { return 6; }
+    virtual float eyeHeight() const { return type_->eyeHeight; } // Entity.getEyeHeight (EntityDimensions.eyeHeight)
+    // EntityType.clientTrackingRange, in chunks; EntityType.updateInterval, in ticks.
+    int trackingRange() const { return type_->trackingRange; }
+    int updateInterval() const { return type_->updateInterval; }
 
     int id() const { return id_; }
     const UUID& uuid() const { return uuid_; }
-    AABB boundingBox() const { return {x - width() / 2, y, z - width() / 2, x + width() / 2, y + height(), z + width() / 2}; }
+    // EntityDimensions.makeBoundingBox (half the width in float, as vanilla).
+    AABB boundingBox() const {
+        double w = width() / 2.0f, h = height();
+        return {x - w, y, z - w, x + w, y + h, z + w};
+    }
     ChunkPos chunkPos() const { return ChunkPos::ofBlock(x, z); }
 
     double x, y, z;
@@ -54,16 +64,8 @@ public:
     // Fire (Entity.remainingFireTicks: below 0 while fire can't take hold yet).
     int remainingFireTicks = -1;
     bool isOnFire() const { return !fireImmune() && remainingFireTicks > 0; }
-    // SynchedEntityData sends only values that differ from the default: the shared flags (on
-    // fire) once the entity has burned.
-    bool everOnFire = false;
-    void writeSharedFlags(ByteWriter& out) const {
-        if (!isOnFire() && !everOnFire) return;
-        out.writeByte(0); // Entity.DATA_SHARED_FLAGS_ID, EntityDataSerializers.BYTE
-        out.writeVarInt(0);
-        out.writeByte(isOnFire() ? 1 : 0);
-    }
-    virtual bool fireImmune() const { return false; }
+    bool hasVisualFire = false; // "HasVisualFire": shown burning whatever its fire ticks
+    virtual bool fireImmune() const { return type_->fireImmune; } // EntityType.fireImmune
     // Entity.hurtServer with a damage source of minecraft:damage_type `type` (no attacker).
     virtual bool hurt(ServerLevel& /*level*/, std::string_view /*type*/, float /*amount*/) { return false; }
     // EntityFluidInteraction: how deep in water / lava the entity is (as of the last update).
@@ -80,10 +82,33 @@ public:
         applyEffectsFromBlocks(level, fx, fy, fz);
     }
 
-    // ServerEntity bookkeeping.
-    bool needsSync = false;   // velocity changed a lot since the last update
-    bool dataChanged = false; // entity data changed since it was sent
-    double sentX = 0, sentY = 0, sentZ = 0;
+    // SynchedEntityData (Entity.entityData) and the values Entity itself keeps there.
+    SynchedEntityData entityData;
+    bool getSharedFlag(int flag) const { return (entityData.getByte(gen::entity_data::Entity::DATA_SHARED_FLAGS_ID) & (1 << flag)) != 0; }
+    void setSharedFlag(int flag, bool value);
+    void setSharedFlagOnFire(bool value) { setSharedFlag(0, value || hasVisualFire); }
+    int airSupply() const { return entityData.getInt(gen::entity_data::Entity::DATA_AIR_SUPPLY_ID); }
+    void setAirSupply(int air) { entityData.setInt(gen::entity_data::Entity::DATA_AIR_SUPPLY_ID, air); }
+    bool isSilent() const { return entityData.getBool(gen::entity_data::Entity::DATA_SILENT); }
+    bool isNoGravity() const { return entityData.getBool(gen::entity_data::Entity::DATA_NO_GRAVITY); }
+    int ticksFrozen() const { return entityData.getInt(gen::entity_data::Entity::DATA_TICKS_FROZEN); }
+    // "CustomName" as saved (a text component), also sent in DATA_CUSTOM_NAME.
+    const std::optional<nbt::Tag>& customName() const { return customName_; }
+    void setCustomName(std::optional<nbt::Tag> name);
+
+    // ServerEntity hooks (see server/level/server_entity.hpp).
+    Vec3 position() const { return {x, y, z}; }
+    Vec3 deltaMovement() const { return {vx, vy, vz}; }
+    virtual Vec3 trackingPosition() const { return position(); }
+    // LivingEntity's SteppedInterpolationHandler: clients replay recorded position steps.
+    virtual bool usesSteppedInterpolation() const { return false; }
+    virtual float yHeadRot() const { return 0.0f; } // Entity.getYHeadRot
+    // Entity.updateDataBeforeSync: last-moment entity data before it's sent.
+    virtual void updateDataBeforeSync() {}
+    bool needsSync = false;              // send position and velocity at the next update (pushed, teleported, ...)
+    bool syncPosition = false;           // a position step to record (bounces), see SteppedInterpolationTracker
+    bool syncVelocity = false;           // markHurt: velocity to everyone, the entity included
+    bool requiresPrecisePosition = false; // always a full position sync, never deltas
 
 protected:
     // Entity.move(MoverType.SELF): collide with blocks, then the landing block's reaction
@@ -109,7 +134,6 @@ protected:
     // and hurt it, water puts it out. (Only the blocks at the end of the move are looked at, not
     // the whole path.)
     void applyEffectsFromBlocks(ServerLevel& level, double fx, double fy, double fz);
-    virtual double eyeHeight() const { return height() * 0.85; } // EntityDimensions' default
     virtual bool isPushedByFluid() const { return true; }
     virtual int soundSource() const { return 6; }                 // Entity.getSoundSource: NEUTRAL
     virtual bool shouldPlayLavaHurtSound() const { return true; }
@@ -121,10 +145,12 @@ protected:
     double fluidHeight_[2] = {0, 0}; // water, lava
     bool eyeInFluid_[2] = {false, false};
 
-    // The fields Entity.saveWithoutId writes for every entity, and reading them back.
+    // The fields Entity.saveWithoutId writes for every entity, and reading them back (Entity.load).
     void saveBase(nbt::Compound& tag) const;
     void loadBase(const nbt::Compound& tag);
 
+    const gen::EntityTypeInfo* type_;
+    std::optional<nbt::Tag> customName_;
     int id_;
     UUID uuid_;
 };

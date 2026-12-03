@@ -282,8 +282,11 @@ break → restart → place → check-the-saved-world steps on a copy of that wo
 - `extracted.json`: block classes, per-state flags (replaceable, collision, sturdy faces, fluids,
   light emission/dampening), light occlusion faces, collision and outline shapes, how fluids treat
   each state (and which collision shapes close the face between two blocks), hardness, sounds and
-  item→block mapping, from `tools/extractor` run against the jar (with vanilla's block tags bound;
-  it checks how `fluids.cpp` combines what it records against vanilla's own methods)
+  item→block mapping, entity types (size, eye height, attachment points, tracking range and update
+  interval, default attributes), mob categories and every `SynchedEntityData` accessor id, from
+  `tools/extractor` run against the jar (with vanilla's block tags bound; it checks how `fluids.cpp`
+  combines what it records against vanilla's own methods, and that the entity data ids along each
+  entity class are complete)
 - `item_components.json`: every item's default components (and a digest: max stack size, tool,
   equippable, fuel, ...) from the components report
 - `loot_tables.json`, `recipes.json`, `enchantments.json`, `*_providers.json`, ...: data packs

@@ -136,7 +136,8 @@ bool MinecraftServer::loadLevel() {
         return out;
     };
     overworld_->onLightWork = [this] { playerList_.broadcastLightChanges(); };
-    overworld_->onEntityAdded = [this](Entity& e) { playerList_.trackNewEntity(e); };
+    overworld_->onEntityAdded = [this](Entity& e) { playerList_.entityTracker().addEntity(e); };
+    overworld_->onEntityRemoved = [this](Entity& e) { playerList_.entityTracker().removeEntity(e); };
     overworld_->skyDarken = [this] { // Level.updateSkyBrightness (no weather yet)
         auto* clock = clocks_.byName("minecraft:overworld");
         return clock ? static_cast<int>(15.0f - 15.0f * ServerClockManager::skyLightMultiplier(clock->totalTicks)) : 0;
@@ -419,6 +420,9 @@ void MinecraftServer::tick() {
     overworld_->tickBlocks();
     overworld_->tickFluids();
     overworld_->tickChunks();
+    // ServerChunkCache.tick -> ChunkMap.tick: entity tracking runs before entities tick, so what's
+    // sent is the state the last tick (and the packets handled since) left behind.
+    playerList_.entityTracker().tick();
     overworld_->runBlockEvents();
     overworld_->setHandlingTick(false);
     overworld_->tickEntities();

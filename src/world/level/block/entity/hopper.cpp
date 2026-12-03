@@ -180,12 +180,11 @@ ItemStack tryMoveInItem(ServerLevel& level, Container* from, Container& to, Item
 bool addItemEntity(ServerLevel& level, Container& hopper, ItemEntity& entity) { // addItem(container, entity)
     ItemStack result = addItem(level, nullptr, hopper, entity.item, std::nullopt);
     if (result.isEmpty()) {
-        entity.item = {};
+        entity.setItem({});
         entity.removed = true; // discard
         return true;
     }
-    entity.item = result;
-    entity.dataChanged = true;
+    entity.setItem(result);
     return false;
 }
 

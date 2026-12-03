@@ -97,6 +97,8 @@ public:
     void runLightUpdates();
     // ChunkMap.addEntity: players in range see a new entity right away (set by PlayerList).
     std::function<void(Entity&)> onEntityAdded;
+    // An entity leaves the level (removed or unloaded), before it's destroyed.
+    std::function<void(Entity&)> onEntityRemoved;
     // The overworld clock's total ticks: where the day timeline is (set by the server).
     std::function<int64_t()> dayTime = [] { return int64_t{0}; };
     // Level.getSkyDarken (15 - the sky light level; set by the server from the overworld clock).
@@ -161,8 +163,6 @@ public:
     }
     std::vector<ItemEntity*> itemsIn(const AABB& box) { return entitiesIn<ItemEntity>(box); }
     void tickEntities();
-    // Ids of entities removed since the last call (for ClientboundRemoveEntitiesPacket).
-    std::vector<int> takeRemovedEntities() { return std::exchange(removedEntities_, {}); }
     // Block collision boxes intersecting `box` (Level.getBlockCollisions), from loaded chunks only.
     std::vector<AABB> collisionBoxes(const AABB& box);
     // Level.clip with ClipContext.Block.COLLIDER (and Fluid.SOURCE_ONLY if `sourceFluids`): the block the
@@ -449,7 +449,6 @@ private:
     LegacyRandom levelRandom_{static_cast<int64_t>((static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}())};
     int32_t randValue_ = static_cast<int32_t>(std::random_device{}());
     std::vector<std::unique_ptr<Entity>> entities_;
-    std::vector<int> removedEntities_;
     std::vector<LevelEvent> events_;
     std::vector<Sound> sounds_;
     std::vector<Particles> particles_;

@@ -27,8 +27,8 @@ double EntityRef::z() const { return player ? player->z : entity->z; }
 float EntityRef::yRot() const { return player ? player->yRot : entity->yRot; }
 float EntityRef::xRot() const { return player ? player->xRot : entity->xRot; }
 AABB EntityRef::boundingBox() const { return player ? player->boundingBox() : entity->boundingBox(); }
-// Entity.getEyeHeight: players' pose; others EntityDimensions' default (0.85 of the height).
-double EntityRef::eyeHeight() const { return player ? player->eyeY() - player->y : entity->height() * 0.85; }
+// Entity.getEyeHeight: players' pose; others their type's EntityDimensions.eyeHeight.
+double EntityRef::eyeHeight() const { return player ? player->eyeY() - player->y : entity->eyeHeight(); }
 bool EntityRef::isAlive() const { return player ? !player->disconnected : !entity->removed; }
 
 double EntityRef::distanceToSqr(double px, double py, double pz) const {

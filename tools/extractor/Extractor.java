@@ -483,6 +483,139 @@ public class Extractor {
             if (attribute.isSyncable()) syncedAttributes.add(BuiltInRegistries.ENVIRONMENT_ATTRIBUTE.getKey(attribute).toString());
         root.add("synced_environment_attributes", syncedAttributes);
 
+        // Entity types: size, category, tracking, the entity class and default attributes.
+        JsonObject entityTypes = new JsonObject();
+        for (var type : BuiltInRegistries.ENTITY_TYPE) {
+            JsonObject t = new JsonObject();
+            var dims = type.getDimensions();
+            t.addProperty("category", type.getCategory().getName());
+            t.addProperty("width", dims.width());
+            t.addProperty("height", dims.height());
+            t.addProperty("eye_height", dims.eyeHeight());
+            t.addProperty("fixed", dims.fixed());
+            // Every attachment point (EntityAttachments.attachments, unrotated), e.g. a camel's two seats.
+            Field attachmentsField = net.minecraft.world.entity.EntityAttachments.class.getDeclaredField("attachments");
+            attachmentsField.setAccessible(true);
+            var attachmentMap = (java.util.Map<net.minecraft.world.entity.EntityAttachment, java.util.List<net.minecraft.world.phys.Vec3>>) attachmentsField.get(dims.attachments());
+            for (var kind : new net.minecraft.world.entity.EntityAttachment[] {net.minecraft.world.entity.EntityAttachment.PASSENGER,
+                    net.minecraft.world.entity.EntityAttachment.VEHICLE, net.minecraft.world.entity.EntityAttachment.NAME_TAG}) {
+                JsonArray points = new JsonArray();
+                for (var p : attachmentMap.get(kind)) {
+                    JsonArray xyz = new JsonArray();
+                    xyz.add(p.x); xyz.add(p.y); xyz.add(p.z);
+                    points.add(xyz);
+                }
+                t.add(kind.name().toLowerCase(java.util.Locale.ROOT) + "_attachments", points);
+            }
+            t.addProperty("fire_immune", type.fireImmune());
+            t.addProperty("summon", type.canSummon());
+            t.addProperty("serialize", type.canSerialize());
+            t.addProperty("spawn_far", type.canSpawnFarFromPlayer());
+            t.addProperty("tracking_range", type.clientTrackingRange());
+            t.addProperty("update_interval", type.updateInterval());
+            t.addProperty("track_deltas", type.trackDeltas());
+            t.addProperty("peaceful", type.isAllowedInPeaceful());
+            t.addProperty("loot_table", type.getDefaultLootTable().map(k -> k.identifier().toString()).orElse(""));
+            Field immune = net.minecraft.world.entity.EntityType.class.getDeclaredField("immuneTo");
+            immune.setAccessible(true);
+            t.addProperty("immune_to", ((net.minecraft.tags.TagKey<?>) immune.get(type)).location().toString());
+            if (net.minecraft.world.entity.ai.attributes.DefaultAttributes.hasSupplier(type)) {
+                var supplier = net.minecraft.world.entity.ai.attributes.DefaultAttributes.getSupplier((net.minecraft.world.entity.EntityType) type);
+                JsonObject attrs = new JsonObject();
+                for (var holder : BuiltInRegistries.ATTRIBUTE.asHolderIdMap())
+                    if (supplier.hasAttribute(holder)) attrs.addProperty(holder.unwrapKey().orElseThrow().identifier().toString(), supplier.getBaseValue(holder));
+                t.add("attributes", attrs);
+            }
+            entityTypes.add(BuiltInRegistries.ENTITY_TYPE.getKey(type).toString(), t);
+        }
+        root.add("entity_types", entityTypes);
+
+        // MobCategory: spawn caps and despawning.
+        JsonObject mobCategories = new JsonObject();
+        for (var c : net.minecraft.world.entity.MobCategory.values()) {
+            JsonObject m = new JsonObject();
+            m.addProperty("max", c.getMaxInstancesPerChunk());
+            m.addProperty("friendly", c.isFriendly());
+            m.addProperty("persistent", c.isPersistent());
+            m.addProperty("despawn_distance", c.getDespawnDistance());
+            m.addProperty("no_despawn_distance", c.getNoDespawnDistance());
+            mobCategories.add(c.getName(), m);
+        }
+        root.add("mob_categories", mobCategories);
+
+        // SynchedEntityData: every EntityDataAccessor field (its id and serializer id), by class.
+        JsonObject serializers = new JsonObject();
+        for (Field f : net.minecraft.network.syncher.EntityDataSerializers.class.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !net.minecraft.network.syncher.EntityDataSerializer.class.isAssignableFrom(f.getType())) continue;
+            f.setAccessible(true);
+            serializers.addProperty(f.getName(), net.minecraft.network.syncher.EntityDataSerializers.getSerializedId((net.minecraft.network.syncher.EntityDataSerializer<?>) f.get(null)));
+        }
+        root.add("entity_data_serializers", serializers);
+        JsonObject entityData = new JsonObject();
+        var accessorIds = new java.util.HashMap<Class<?>, java.util.List<Integer>>();
+        var entityClasses = new java.util.ArrayList<Class<?>>();
+        var jarUrl = net.minecraft.world.entity.Entity.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var jar = new java.util.jar.JarFile(new java.io.File(jarUrl.toURI()))) {
+            var names = new java.util.ArrayList<String>();
+            for (var en = jar.entries(); en.hasMoreElements(); ) {
+                String n = en.nextElement().getName();
+                if (n.startsWith("net/minecraft/") && n.endsWith(".class")) names.add(n);
+            }
+            java.util.Collections.sort(names);
+            for (String n : names) {
+                Class<?> cls;
+                try {
+                    cls = Class.forName(n.substring(0, n.length() - 6).replace('/', '.'), false, Extractor.class.getClassLoader());
+                } catch (Throwable e) {
+                    continue;
+                }
+                JsonObject fields = new JsonObject();
+                var ids = new java.util.ArrayList<Integer>();
+                try {
+                    if (net.minecraft.world.entity.Entity.class.isAssignableFrom(cls)) entityClasses.add(cls);
+                    for (Field f : cls.getDeclaredFields()) {
+                        if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType() != net.minecraft.network.syncher.EntityDataAccessor.class) continue;
+                        f.setAccessible(true);
+                        var acc = (net.minecraft.network.syncher.EntityDataAccessor<?>) f.get(null);
+                        JsonArray a = new JsonArray();
+                        a.add(acc.id());
+                        a.add(net.minecraft.network.syncher.EntityDataSerializers.getSerializedId(acc.serializer()));
+                        fields.add(f.getName(), a);
+                        ids.add(acc.id());
+                    }
+                } catch (Throwable e) {
+                    continue;
+                }
+                if (fields.size() > 0) {
+                    String simple = cls.getName().substring(cls.getName().lastIndexOf('.') + 1);
+                    if (entityData.has(simple)) System.err.println("WARNING: two classes named " + simple + " define entity data accessors");
+                    entityData.add(simple, fields);
+                    accessorIds.put(cls, ids);
+                }
+            }
+        }
+        // Along every entity class chain the accessor ids must be 0..n-1, each once; a gap or a
+        // repeat means an accessor field was missed (or SynchedEntityData changed how it numbers).
+        // n is how many values an entity of that class defines (SynchedEntityData.Builder's size).
+        JsonObject entityDataCounts = new JsonObject();
+        for (Class<?> cls : entityClasses) {
+            var ids = new java.util.ArrayList<Integer>();
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) ids.addAll(accessorIds.getOrDefault(c, java.util.List.of()));
+            java.util.Collections.sort(ids);
+            String simple = cls.getName().substring(cls.getName().lastIndexOf('.') + 1);
+            if (entityDataCounts.has(simple) && entityDataCounts.get(simple).getAsInt() != ids.size())
+                System.err.println("WARNING: two entity classes named " + simple + " with different entity data counts");
+            entityDataCounts.addProperty(simple, ids.size());
+            for (int i = 0; i < ids.size(); i++)
+                if (ids.get(i) != i) {
+                    System.err.println("WARNING: entity data ids of " + cls.getName() + " are not 0.." + (ids.size() - 1) + ": " + ids);
+                    break;
+                }
+        }
+        if (entityClasses.isEmpty()) System.err.println("WARNING: no entity classes found in the jar");
+        root.add("entity_data", entityData);
+        root.add("entity_data_counts", entityDataCounts);
+
         try (FileWriter out = new FileWriter(args[0])) {
             new GsonBuilder().create().toJson(root, out);
         }

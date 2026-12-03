@@ -253,6 +253,7 @@ void ServerGamePacketListener::handlePlayerPositionChange(double tx, double ty, 
         bool mayfly = creative || spectator;
         clientIsFloating_ = yd >= -0.03125 && !standsOnSomething && !spectator && !server_.properties().allowFlight && !mayfly &&
                             !player_.hasEffect(kLevitation) && noBlocksAround();
+        server_.playerList().entityTracker().move(player_); // ServerChunkCache.move
         player_.onGround = onGround;
         (void)horizontalCollision;
         lastGoodX_ = player_.x, lastGoodY_ = player_.y, lastGoodZ_ = player_.z;

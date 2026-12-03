@@ -10,6 +10,7 @@
 #include "server/minecraft_server.hpp"
 #include "server/network/listeners.hpp"
 #include "server/players/player_data.hpp"
+#include "util/mth.hpp"
 #include "util/log.hpp"
 #include "world/entity/experience_orb.hpp"
 #include "world/item/crafting/recipes.hpp"
@@ -21,7 +22,7 @@ namespace mc {
 namespace pk = packets::play_cb;
 
 namespace {
-int8_t packDegrees(float angle) { return static_cast<int8_t>(static_cast<int>(std::floor(angle * 256.0f / 360.0f))); }
+using mth::packDegrees;
 
 int difficultyId(std::string_view name) {
     if (name == "peaceful") return 0;
@@ -109,11 +110,10 @@ void PlayerList::sendPlayerInfo(Connection& to, const std::vector<ServerPlayer*>
 }
 
 void PlayerList::sendAddEntity(Connection& to, const ServerPlayer& e) {
-    static const int playerType = registries::id("minecraft:entity_type", "minecraft:player").value_or(0);
     Packet p(pk::ADD_ENTITY);
     p.writeVarInt(e.id());
     p.writeUUID(e.profile().id);
-    p.writeVarInt(playerType);
+    p.writeVarInt(gen::entity_type::PLAYER);
     p.writeDouble(e.x);
     p.writeDouble(e.y);
     p.writeDouble(e.z);
@@ -250,6 +250,7 @@ void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInf
     conn.send(waitForChunks);
 
     player.updateChunkTracking(props.viewDistance);
+    entityTracker_.addPlayer(player); // (ChunkMap.addEntity for the player)
 
     log::info("{}[/{}] logged in with entity id {} at ({:.1f}, {:.1f}, {:.1f})", player.profile().name, conn.remoteAddress(),
               player.id(), player.x, player.y, player.z);
@@ -267,6 +268,7 @@ void PlayerList::remove(ServerPlayer& player) {
     if (player.containerMenu != player.inventoryMenu.get()) player.doCloseContainer();
     int entityId = player.id();
     std::string name = player.profile().name;
+    entityTracker_.removePlayer(player);
     std::erase_if(players_, [&](const auto& p) { return p.get() == &player; });
     updateSleepingPlayerList(); // (onTrackingEnd)
 
@@ -333,14 +335,10 @@ void PlayerList::broadcastTime(bool fullClocks) {
 void PlayerList::broadcastPlayerData(ServerPlayer& player) {
     Packet p(pk::SET_ENTITY_DATA);
     p.writeVarInt(player.id());
-    p.writeByte(6);     // Entity.DATA_POSE
-    p.writeVarInt(20);  // EntityDataSerializers.POSE
-    p.writeVarInt(player.sleepingPos ? 2 : 0); // SLEEPING / STANDING
-    p.writeByte(14);    // LivingEntity.SLEEPING_POS_ID
-    p.writeVarInt(11);  // EntityDataSerializers.OPTIONAL_BLOCK_POS
-    p.writeBool(player.sleepingPos.has_value());
-    if (player.sleepingPos) p.writeBlockPos(player.sleepingPos->x, player.sleepingPos->y, player.sleepingPos->z);
-    p.writeByte(0xff);
+    namespace d = gen::entity_data;
+    using SED = SynchedEntityData;
+    SED::writeValues(p, {{d::Entity::DATA_POSE.id, d::Entity::DATA_POSE.serializer, SED::varInt(player.sleepingPos ? 2 : 0)}, // Pose SLEEPING / STANDING
+                         {d::LivingEntity::SLEEPING_POS_ID.id, d::LivingEntity::SLEEPING_POS_ID.serializer, SED::optionalBlockPos(player.sleepingPos)}});
     for (auto& other : players_) other->connection().send(p);
 }
 
@@ -481,31 +479,6 @@ void PlayerList::broadcastEquipment(ServerPlayer& p) {
     broadcastAll(packet, &p);
 }
 
-void PlayerList::sendEntitySpawn(Connection& to, const Entity& e) {
-    Packet add(pk::ADD_ENTITY);
-    add.writeVarInt(e.id());
-    add.writeUUID(e.uuid());
-    add.writeVarInt(registries::id("minecraft:entity_type", e.type()).value_or(0));
-    add.writeDouble(e.x);
-    add.writeDouble(e.y);
-    add.writeDouble(e.z);
-    add.writeLpVec3(e.vx, e.vy, e.vz);
-    add.writeByte(static_cast<uint8_t>(static_cast<int>(std::floor(e.xRot * 256.0f / 360.0f)))); // Mth.packDegrees
-    add.writeByte(static_cast<uint8_t>(static_cast<int>(std::floor(e.yRot * 256.0f / 360.0f))));
-    add.writeByte(0); // head
-    add.writeVarInt(e.spawnData());
-    to.send(add);
-    sendEntityData(to, e);
-}
-
-void PlayerList::sendEntityData(Connection& to, const Entity& e) {
-    Packet data(pk::SET_ENTITY_DATA);
-    data.writeVarInt(e.id());
-    if (!e.writeEntityData(data)) return;
-    data.writeByte(0xff);
-    to.send(data);
-}
-
 void PlayerList::touchItems(ServerPlayer& player) {
     // Player.aiStep -> touch(entity) -> ItemEntity / ExperienceOrb.playerTouch
     if (player.gameMode == GameType::Spectator) return;
@@ -517,108 +490,24 @@ void PlayerList::touchItems(ServerPlayer& player) {
         take.writeVarInt(orb->id());
         take.writeVarInt(player.id());
         take.writeVarInt(1);
-        for (auto& p : players_)
-            if (p.get() == &player || p->seenEntities.contains(orb->id())) p->connection().send(take);
+        entityTracker_.broadcast(*orb, take); // Player.take: ChunkMap.broadcast
         orb->playerTouch(level, player);
     }
     for (ItemEntity* item : level.itemsIn(player.boundingBox().inflate(1.0, 0.5, 1.0))) {
+        // ItemEntity.playerTouch: the inventory takes from the entity's own stack, in place.
+        // Inventory.add is only true once all of it fit (a creative player's leftover is deleted),
+        // so a partial pickup sends nothing: no take packet, no entity data.
         if (item->removed || item->pickupDelay != 0 || (item->target && !(*item->target == player.profile().id))) continue;
-        int before = item->item.count;
-        ItemStack stack = item->item;
-        player.inventory.add(stack);
-        int taken = before - (stack.isEmpty() ? 0 : stack.count);
-        if (taken <= 0) continue;
-        // ClientboundTakeItemEntityPacket to everyone tracking the item, and the collector.
-        Packet take(pk::TAKE_ITEM_ENTITY);
+        int orgCount = item->item.count;
+        bool added = player.inventory.add(item->item);
+        if (!added && player.hasInfiniteMaterials()) item->item = {}, added = true;
+        if (!added) continue;
+        Packet take(pk::TAKE_ITEM_ENTITY); // Player.take: to the item's trackers (ChunkMap.broadcast)
         take.writeVarInt(item->id());
         take.writeVarInt(player.id());
-        take.writeVarInt(taken);
-        for (auto& p : players_)
-            if (p.get() == &player || p->seenEntities.contains(item->id())) p->connection().send(take);
-        if (stack.isEmpty()) {
-            item->removed = true;
-        } else {
-            item->item = stack;
-            item->dataChanged = true;
-        }
-    }
-}
-
-bool PlayerList::inTrackingRange(const ServerPlayer& p, const Entity& e) const {
-    int range = std::min(e.trackingRange(), server_.properties().viewDistance) * 16; // EntityType.clientTrackingRange
-    return p.hasChunk(e.chunkPos()) && std::abs(e.x - p.x) <= range && std::abs(e.z - p.z) <= range;
-}
-
-void PlayerList::trackNewEntity(Entity& e) {
-    for (auto& p : players_) {
-        if (e.removed || p->seenEntities.contains(e.id()) || !inTrackingRange(*p, e)) continue;
-        sendEntitySpawn(p->connection(), e);
-        p->seenEntities.insert(e.id());
-    }
-}
-
-void PlayerList::trackEntities() {
-    ServerLevel& level = server_.overworld();
-    std::vector<int> removed = level.takeRemovedEntities();
-    for (auto& p : players_) {
-        std::vector<int> gone;
-        for (int id : removed)
-            if (p->seenEntities.erase(id)) gone.push_back(id);
-        for (const auto& e : level.entities()) {
-            if (e->removed) continue;
-            bool inRange = inTrackingRange(*p, *e);
-            bool seen = p->seenEntities.contains(e->id());
-            if (inRange && !seen) {
-                sendEntitySpawn(p->connection(), *e);
-                p->seenEntities.insert(e->id());
-            } else if (!inRange && seen) {
-                p->seenEntities.erase(e->id());
-                gone.push_back(e->id());
-            }
-        }
-        if (!gone.empty()) {
-            Packet rm(pk::REMOVE_ENTITIES);
-            rm.writeVarInt(static_cast<int32_t>(gone.size()));
-            for (int id : gone) rm.writeVarInt(id);
-            p->connection().send(rm);
-        }
-    }
-    // ServerEntity.sendChanges (updateInterval 20; velocity when it changed a lot).
-    for (const auto& ent : level.entities()) {
-        Entity* item = ent.get();
-        if (item->removed) continue;
-        std::vector<ServerPlayer*> trackers;
-        for (auto& p : players_)
-            if (p->seenEntities.contains(item->id())) trackers.push_back(p.get());
-        if (item->dataChanged) {
-            for (auto* t : trackers) sendEntityData(t->connection(), *item);
-            item->dataChanged = false;
-        }
-        bool update = item->tickCount % 20 == 0 || item->needsSync;
-        if (!update) continue;
-        // ServerEntity: ignore movement below 1/4096 of a block (7.6e-6 squared).
-        double mx = item->x - item->sentX, my = item->y - item->sentY, mz = item->z - item->sentZ;
-        bool moved = mx * mx + my * my + mz * mz >= 7.62939453125e-6;
-        if (moved) {
-            Packet sync(pk::ENTITY_POSITION_SYNC);
-            sync.writeVarInt(item->id());
-            sync.writeVarInt(0); // PositionPath.Linear
-            sync.writeDouble(item->x);
-            sync.writeDouble(item->y);
-            sync.writeDouble(item->z);
-            sync.writeFloat(0);
-            sync.writeFloat(0);
-            sync.writeBool(item->onGround);
-            for (auto* t : trackers) t->connection().send(sync);
-            item->sentX = item->x, item->sentY = item->y, item->sentZ = item->z;
-        }
-        if (item->needsSync || moved) {
-            Packet motion(pk::SET_ENTITY_MOTION);
-            motion.writeVarInt(item->id());
-            motion.writeLpVec3(item->vx, item->vy, item->vz);
-            for (auto* t : trackers) t->connection().send(motion);
-        }
-        item->needsSync = false;
+        take.writeVarInt(orgCount);
+        entityTracker_.broadcast(*item, take);
+        if (item->item.isEmpty()) item->removed = true;
     }
 }
 
@@ -731,7 +620,6 @@ void PlayerList::tick() {
                 }
     }
     for (auto& p : players_) touchItems(*p);
-    trackEntities();
     for (auto& p : players_) {
         // ServerPlayer.tick: the open menu's changes, and closing it when it's no longer valid.
         p->containerMenu->broadcastChanges();
