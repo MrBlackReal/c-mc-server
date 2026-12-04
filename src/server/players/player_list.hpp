@@ -17,7 +17,7 @@ class Packet;
 // Port of PlayerList: joining, leaving and broadcasting.
 class PlayerList {
 public:
-    // ChunkMap's entity tracking (non-player entities).
+    // ChunkMap's entity tracking (players included).
     EntityTracker& entityTracker() { return entityTracker_; }
     // Light sections that changed, as ClientboundLightUpdatePacket (also before a chunk is sent).
     void broadcastLightChanges();
@@ -34,6 +34,9 @@ public:
     // PlayerList.disconnectAllPlayersWithProfile: kicks players with this id (logging in twice).
     bool disconnectAllPlayersWithProfile(const UUID& id);
     void remove(ServerPlayer& player);
+    // PlayerList.respawn: the dead player comes back as a new ServerPlayer (returned) for the same
+    // connection and entity id.
+    ServerPlayer& respawn(ServerPlayer& player);
 
     void broadcastAll(const Packet& packet, const ServerPlayer* except = nullptr);
     // PlayerList.broadcastChatMessage: to everyone, as player chat (or disguised, from the
@@ -44,6 +47,9 @@ public:
     void broadcastSystemMessage(const Component& message);
 
     void tick();
+    // ServerChunkCache.broadcastChangedChunks: light and block changes to the players that have
+    // the chunks (from the level tick, after the chunk ticks).
+    void broadcastBlockChanges();
 
     // Operators (ops.json): DedicatedPlayerList.loadOps, PlayerList.op/deop/isOp.
     void loadOps();
@@ -61,19 +67,15 @@ public:
 
     void sendTimeSync(Connection& to, bool fullClocks);
     void broadcastTime(bool fullClocks);
-    // The player's pose and bed (SynchedEntityData) to everyone, the player included.
-    void broadcastPlayerData(ServerPlayer& player);
     // ServerLevel.updateSleepingPlayerList: counts sleepers and tells everyone.
     void updateSleepingPlayerList();
+    // BlockEntity.getUpdatePacket: ClientboundBlockEntityDataPacket for a block entity whose type
+    // sends updates (signs, banners, ...), else nothing.
+    static std::optional<Packet> blockEntityUpdatePacket(ServerLevel& level, BlockPos pos);
 
 private:
     void sendPlayerInfo(Connection& to, const std::vector<ServerPlayer*>& entries);
-    void sendAddEntity(Connection& to, const ServerPlayer& p);
-    void broadcastBlockChanges();
-
-    void touchItems(ServerPlayer& player);
-    void broadcastEquipment(ServerPlayer& p);
-    void sendEquipment(Connection& to, const ServerPlayer& p);
+    void writeCommonSpawnInfo(Packet& p, ServerPlayer& player);
 
     MinecraftServer& server_;
     EntityTracker entityTracker_;

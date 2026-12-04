@@ -54,7 +54,7 @@ public class Extractor {
         var lookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
 
         // Per block state, indexed by the global state id (Block.BLOCK_STATE_REGISTRY).
-        JsonArray states = new JsonArray();
+        JsonArray states = new JsonArray(), states2 = new JsonArray();
         JsonArray shapes = new JsonArray();
         JsonArray stateShapes = new JsonArray();
         java.util.Map<String, Integer> shapeIndex = new java.util.HashMap<>();
@@ -100,6 +100,9 @@ public class Extractor {
             if (state.useShapeForLightOcclusion()) flags |= 1 << 30;
             if (fluid.isRandomlyTicking()) flags |= 1 << 31;
             states.add(flags);
+            int flags2 = 0; // the second set (state_flags2)
+            if (state.isSuffocating(level, pos)) flags2 |= 1;
+            states2.add(flags2);
             // The state's fluid and how fluids treat the block (FlowingFluid, BucketItem), see
             // FluidInfo in fluids.hpp: type (minecraft:fluid id), amount, falling, blocksMotion,
             // collision shape is Shapes.block(), LiquidBlockContainer, BucketPickup,
@@ -244,6 +247,7 @@ public class Extractor {
         }
         if (ruleMismatches > 0) System.err.println("WARNING: fluid pass-through rules differ from fluids.cpp's rebuild in " + ruleMismatches + " samples");
         root.add("state_flags", states);
+        root.add("state_flags2", states2);
         root.add("shapes", shapes);
         root.add("state_shape", stateShapes);
         root.add("face_masks", faceMasks);
@@ -266,10 +270,16 @@ public class Extractor {
             s.addProperty("break", BuiltInRegistries.SOUND_EVENT.getKey(sound.getBreakSound()).toString());
             s.addProperty("volume", sound.getVolume());
             s.addProperty("pitch", sound.getPitch());
+            s.addProperty("fall", BuiltInRegistries.SOUND_EVENT.getKey(sound.getFallSound()).toString());
+            s.addProperty("step", BuiltInRegistries.SOUND_EVENT.getKey(sound.getStepSound()).toString());
             b.add("sound", s);
             Item item = block.asItem();
             b.addProperty("item", BuiltInRegistries.ITEM.getKey(item).toString());
             b.addProperty("friction", block.getFriction());
+            if (block.getFallDistanceReduction() != 0.0F) b.addProperty("fall_distance_reduction", block.getFallDistanceReduction());
+            if (block.getSpeedFactor() != 1.0F) b.addProperty("speed_factor", block.getSpeedFactor());
+            if (block.getJumpFactor() != 1.0F) b.addProperty("jump_factor", block.getJumpFactor());
+            if (block.getBounceRestitution() != 0.0F) b.addProperty("bounce_restitution", block.getBounceRestitution());
             block.getLootTable().ifPresent(key -> b.addProperty("loot_table", key.identifier().toString()));
             b.addProperty("instrument", block.defaultBlockState().instrument().getSerializedName());
             // Open/close (or click on/off) sounds from the block's BlockSetType / WoodType.
@@ -477,6 +487,48 @@ public class Extractor {
         }
         root.add("effect_modifiers", effects);
 
+        // MobEffectInstance.getParticleOptions (DATA_EFFECT_PARTICLES): the particle type and, for a
+        // ColorParticleOption, its ARGB colour (ambient effects are fainter).
+        JsonObject effectParticles = new JsonObject();
+        Field colorField = net.minecraft.core.particles.ColorParticleOption.class.getDeclaredField("color");
+        colorField.setAccessible(true);
+        for (var holder : BuiltInRegistries.MOB_EFFECT.asHolderIdMap()) {
+            JsonObject e = new JsonObject();
+            for (boolean ambient : new boolean[] {false, true}) {
+                var options = new net.minecraft.world.effect.MobEffectInstance(holder, 1, 0, ambient, true).getParticleOptions();
+                JsonObject o = new JsonObject();
+                o.addProperty("type", BuiltInRegistries.PARTICLE_TYPE.getKey(options.getType()).toString());
+                if (options instanceof net.minecraft.core.particles.ColorParticleOption c) o.addProperty("color", colorField.getInt(c));
+                else if (!(options instanceof net.minecraft.core.particles.SimpleParticleType))
+                    System.err.println("WARNING: effect particle " + options + " is neither simple nor coloured");
+                e.add(ambient ? "ambient" : "normal", o);
+            }
+            effectParticles.add(holder.unwrapKey().orElseThrow().identifier().toString(), e);
+        }
+        root.add("effect_particles", effectParticles);
+
+        // Potion.getEffects: what drinking (or a splash, an arrow, a cloud of) each potion gives.
+        JsonObject potions = new JsonObject();
+        for (var potion : BuiltInRegistries.POTION) {
+            JsonArray list = new JsonArray();
+            for (var effect : potion.getEffects()) {
+                JsonObject e = new JsonObject();
+                e.addProperty("effect", effect.getEffect().unwrapKey().orElseThrow().identifier().toString());
+                e.addProperty("duration", effect.getDuration());
+                e.addProperty("amplifier", effect.getAmplifier());
+                e.addProperty("ambient", effect.isAmbient());
+                e.addProperty("visible", effect.isVisible());
+                e.addProperty("show_icon", effect.showIcon());
+                list.add(e);
+            }
+            potions.add(BuiltInRegistries.POTION.getKey(potion).toString(), list);
+        }
+        root.add("potions", potions);
+        // Potion.name: the base name potion items are called by ("long_poison" -> "poison").
+        JsonObject potionNames = new JsonObject();
+        for (var potion : BuiltInRegistries.POTION) potionNames.addProperty(BuiltInRegistries.POTION.getKey(potion).toString(), potion.name());
+        root.add("potion_names", potionNames);
+
         // Environment attributes clients get (EnvironmentAttribute.isSyncable).
         JsonArray syncedAttributes = new JsonArray();
         for (var attribute : BuiltInRegistries.ENVIRONMENT_ATTRIBUTE)
@@ -542,6 +594,31 @@ public class Extractor {
             mobCategories.add(c.getName(), m);
         }
         root.add("mob_categories", mobCategories);
+
+        // Pose ids, and the per-pose sizes that don't come from the EntityType: LivingEntity's
+        // sleeping box and Avatar.POSES (players).
+        JsonObject poses = new JsonObject();
+        for (var pose : net.minecraft.world.entity.Pose.values()) poses.addProperty(pose.getSerializedName(), pose.id());
+        root.add("poses", poses);
+        java.util.function.Function<net.minecraft.world.entity.EntityDimensions, JsonObject> dimsJson = d -> {
+            JsonObject o = new JsonObject();
+            o.addProperty("width", d.width());
+            o.addProperty("height", d.height());
+            o.addProperty("eye_height", d.eyeHeight());
+            o.addProperty("fixed", d.fixed());
+            return o;
+        };
+        JsonObject poseDims = new JsonObject();
+        Field sleeping = net.minecraft.world.entity.LivingEntity.class.getDeclaredField("SLEEPING_DIMENSIONS");
+        sleeping.setAccessible(true);
+        poseDims.add("living_sleeping", dimsJson.apply((net.minecraft.world.entity.EntityDimensions) sleeping.get(null)));
+        Field avatarPoses = net.minecraft.world.entity.Avatar.class.getDeclaredField("POSES");
+        avatarPoses.setAccessible(true);
+        JsonObject avatar = new JsonObject();
+        for (var e : ((java.util.Map<net.minecraft.world.entity.Pose, net.minecraft.world.entity.EntityDimensions>) avatarPoses.get(null)).entrySet())
+            avatar.add(e.getKey().getSerializedName(), dimsJson.apply(e.getValue()));
+        poseDims.add("avatar", avatar);
+        root.add("pose_dimensions", poseDims);
 
         // SynchedEntityData: every EntityDataAccessor field (its id and serializer id), by class.
         JsonObject serializers = new JsonObject();

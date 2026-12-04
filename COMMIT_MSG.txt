@@ -1,0 +1,73 @@
+Entities: living entities and players: health, damage, food, effects, item use, combat, movement
+
+Phase 3 of the entities milestone: LivingEntity, and ServerPlayer as one. Also the server-side
+player movement, the mace and spears.
+
+Data from the jar (tools/extractor, gen_data.py):
+- Effect particles (type, ARGB colour, ambient), potions' effects and base names
+- Pose ids and the per-pose sizes not in the EntityType (sleeping, Avatar.POSES)
+- Block step and fall sounds, fall distance reduction, speed and jump factors, bounce
+  restitution; a second set of state flags (isSuffocating)
+
+LivingEntity (world/entity/living_entity, living_entity_travel):
+- AttributeMap port (modifiers, base values, syncing), MobEffectInstance and effect ticks
+  (world/effect), poses and dimensions, equipment and its change detection
+- The hurt pipeline: damage cooldown, armor (with Breach), resistance, protection
+  enchantments, absorption, knockback, hurt sounds, CombatTracker death messages, death and
+  drops (world/damagesource)
+- Fall damage, with the impulse context (a smash's grace time; landing above where it struck)
+- aiStep with travel: air, fluids, gliding, climbing, levitation, slow falling
+- Freezing in powder snow (frost up to 140 ticks, then damage every 40; thawing)
+
+Entity.move (full port):
+- Stuck-in-block multipliers, backing off edges when sneaking, collision with step-up
+- Supporting block and onGround with movement, fall-damage-resetting clips
+- Bounces (slime, beds) with vanilla's restitution formula, block speed factors
+- Step sounds, including water swims and carpets over a block; the crystal chime
+- Inside-block effects in vanilla's order (freeze, fire, lava, extinguish): berry bushes,
+  cobwebs, powder snow, cauldrons
+- Items and orbs judge the block under them from right below (0.999999), as in vanilla
+
+ServerPlayer : LivingEntity:
+- Tracked by EntityTracker; health, food and experience packets; death, respawn (a new object
+  in place) and keepInventory
+- Food (world/food): exhaustion sources, saturation, regeneration, starvation, the cake
+- Item use (world/item/consumable): eating, drinking, use remainders, consume effects, chorus
+  fruit, the totem; use cooldowns (item_cooldowns); turtle helmet
+- Movement: between packets the server runs LivingEntity.travel and snaps the position back,
+  as vanilla does (velocity, onGround and the collision flags stay). The packet's move goes
+  through Entity.move. Gliding gets its own speed limit and the movement-check gamerules apply
+- Attack (server_player_attack): attack strength, crits, sweeps, knockback, enchantment damage
+  and post-attack effects; shields (BlocksAttacks); right-click armor swaps
+- The mace: smash damage by fall distance, Density, the smash sounds, knockback around the
+  target, landing particles and the fall-damage grace
+- Spears (world/item/spear): the jab (STAB, along the weapon's reach), the charge (kinetic
+  damage by relative speed, per-target contact cooldown) and Lunge
+
+Enchantments: armor effectiveness (Breach), fall-based damage (Density), post-piercing
+effects; apply_impulse, apply_exhaustion and play_sound effects; entity conditions with player
+game mode and food, in-water and flying flags.
+
+Commands: /give, /clear (with item predicates), /effect, /damage, /kill and /summon (items,
+experience orbs and falling blocks).
+
+Behaviour fixed to match vanilla:
+- Sounds, level events and particles go out at once, in vanilla's order; block changes are
+  broadcast after tickChunks
+- Players leave chunk tracking when removed, so a respawn resends the whole view
+
+Tests:
+- tools/test_health.py: falls, /damage, cactus, magma, /kill, respawn, death messages, food,
+  effects, item use
+- tools/test_combat.py: attacks, crits, sweeps, knockback, shields, enchantments, thorns, pvp
+- tools/test_walking.py: footsteps, carpets, freezing and thawing
+- test_movement.py: the floating test hovers higher; a low hover lands in the server-side fall
+  on vanilla too
+- All four pass on ours and on vanilla (run_vanilla_test.sh)
+
+Not done yet (TODO in the source): mobs' AI, attacks and charges; vehicles and dismounting;
+teams and isAlliedTo; stats; Wind Burst and other explosions; projectiles (deflection,
+piercing arrows); Frost Walker and Soul Speed; spawn protection and the world border.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N8JjaddthRBEKqzv4QcniE

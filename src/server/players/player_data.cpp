@@ -15,16 +15,6 @@ struct EquipName {
 constexpr EquipName kEquipment[] = {{EquipmentSlot::OffHand, "offhand"}, {EquipmentSlot::Feet, "feet"}, {EquipmentSlot::Legs, "legs"},
                                     {EquipmentSlot::Chest, "chest"}, {EquipmentSlot::Head, "head"}};
 
-nbt::List doubles(std::initializer_list<double> v) {
-    nbt::List l{nbt::TagType::Double, {}};
-    for (double d : v) l.items.push_back(d);
-    return l;
-}
-nbt::List floats(std::initializer_list<float> v) {
-    nbt::List l{nbt::TagType::Float, {}};
-    for (float f : v) l.items.push_back(f);
-    return l;
-}
 } // namespace
 
 void load(ServerPlayer& p, const nbt::Compound& tag) {
@@ -32,10 +22,7 @@ void load(ServerPlayer& p, const nbt::Compound& tag) {
     if (const nbt::List* pos = tag.getList("Pos"); pos && pos->items.size() == 3) {
         p.x = pos->items[0].asDouble(), p.y = pos->items[1].asDouble(), p.z = pos->items[2].asDouble();
     }
-    if (const nbt::List* rot = tag.getList("Rotation"); rot && rot->items.size() == 2) {
-        p.yRot = static_cast<float>(rot->items[0].asDouble());
-        p.xRot = static_cast<float>(rot->items[1].asDouble());
-    }
+    p.loadEntityData(tag); // Entity.load and LivingEntity.readAdditionalSaveData
     if (tag.contains("playerGameType")) p.gameMode = static_cast<GameType>(std::clamp(tag.getInt("playerGameType"), 0, 3));
     p.inventory.setSelected(std::clamp(tag.getInt("SelectedItemSlot"), 0, Inventory::kHotbarSize - 1));
     if (const nbt::List* inv = tag.getList("Inventory")) {
@@ -72,40 +59,25 @@ void load(ServerPlayer& p, const nbt::Compound& tag) {
     p.experienceLevel = tag.getInt("XpLevel");
     p.totalExperience = tag.getInt("XpTotal");
     p.enchantmentSeed = tag.getInt("XpSeed");
-    p.score = tag.getInt("Score");
-    // LivingEntity "active_effects" (MobEffectInstance.CODEC)
-    if (const nbt::List* effects = tag.getList("active_effects")) {
-        for (const auto& e : effects->items) {
-            const nbt::Compound* c = e.asCompound();
-            if (!c) continue;
-            auto id = registries::id("minecraft:mob_effect", c->getString("id"));
-            if (!id) continue;
-            ServerPlayer::EffectInstance inst;
-            inst.amplifier = c->getInt("amplifier") & 0xFF;
-            inst.duration = c->getInt("duration");
-            inst.ambient = c->getBool("ambient");
-            inst.visible = c->getBool("show_particles", true);
-            inst.showIcon = c->getBool("show_icon", inst.visible);
-            p.effects[*id] = inst;
-        }
+    p.setScore(tag.getInt("Score"));
+    p.foodData.read(tag);
+    if (const nbt::Compound* death = tag.getCompound("LastDeathLocation")) { // GlobalPos.CODEC
+        const std::vector<int32_t>* pos = death->getIntArray("pos");
+        if (pos && pos->size() == 3) p.lastDeathLocation = {death->getString("dimension"), BlockPos{(*pos)[0], (*pos)[1], (*pos)[2]}};
     }
+    // Player.readAdditionalSaveData: the walking speed from the abilities
+    if (const nbt::Compound* abilities = tag.getCompound("abilities"))
+        p.attribute(gen::attribute::MOVEMENT_SPEED)->setBaseValue(static_cast<float>(abilities->getDouble("walkSpeed", 0.1f)));
 }
 
 nbt::Compound save(const ServerPlayer& constPlayer) {
     auto& p = const_cast<ServerPlayer&>(constPlayer); // Inventory accessors are non-const
     nbt::Compound tag = p.savedTag;
+    p.saveEntityData(tag); // Entity.saveWithoutId and LivingEntity.addAdditionalSaveData
     tag.put("DataVersion", kDataVersion);
-    tag.put("Pos", doubles({p.x, p.y, p.z}));
-    tag.put("Rotation", floats({p.yRot, p.xRot}));
-    if (!tag.contains("Motion")) tag.put("Motion", doubles({0, 0, 0}));
-    tag.put("OnGround", nbt::byteTag(p.onGround));
     tag.put("Dimension", std::string(p.level().dimension()));
-    const UUID& id = p.profile().id;
-    tag.put("UUID", std::vector<int32_t>{static_cast<int32_t>(id.most >> 32), static_cast<int32_t>(id.most),
-                                         static_cast<int32_t>(id.least >> 32), static_cast<int32_t>(id.least)});
     tag.put("playerGameType", static_cast<int>(p.gameMode));
-    if (!tag.contains("Health")) tag.put("Health", 20.0f);
-    if (!tag.contains("foodLevel")) tag.put("foodLevel", 20);
+    p.foodData.save(tag);
 
     // GameType.updatePlayerAbilities
     nbt::Compound abilities;
@@ -145,7 +117,15 @@ nbt::Compound save(const ServerPlayer& constPlayer) {
     tag.put("XpLevel", p.experienceLevel);
     tag.put("XpTotal", p.totalExperience);
     tag.put("XpSeed", p.enchantmentSeed);
-    tag.put("Score", p.score);
+    tag.put("Score", p.score());
+    tag.remove("LastDeathLocation");
+    if (p.lastDeathLocation) {
+        nbt::Compound death;
+        death.put("dimension", p.lastDeathLocation->first);
+        const BlockPos& pos = p.lastDeathLocation->second;
+        death.put("pos", std::vector<int32_t>{pos.x, pos.y, pos.z});
+        tag.put("LastDeathLocation", std::move(death));
+    }
     tag.put("SelectedItemSlot", p.inventory.selected());
     nbt::List inv{nbt::TagType::Compound, {}};
     for (int i = 0; i < Inventory::kMainSize; i++) {
@@ -162,22 +142,6 @@ nbt::Compound save(const ServerPlayer& constPlayer) {
         if (!s.isEmpty()) eq.put(name, item_nbt::write(s));
     }
     tag.put("equipment", std::move(eq));
-    tag.remove("active_effects");
-    if (!p.effects.empty()) {
-        nbt::List effects{nbt::TagType::Compound, {}};
-        for (const auto& [id, e] : p.effects) {
-            nbt::Compound c;
-            for (const auto& r : gen::kStaticRegistries)
-                if (r.name == "minecraft:mob_effect") c.put("id", std::string(r.entries[id]));
-            if (e.amplifier != 0) c.put("amplifier", static_cast<int8_t>(e.amplifier));
-            if (e.duration != 0) c.put("duration", e.duration);
-            if (e.ambient) c.put("ambient", nbt::byteTag(true));
-            if (!e.visible) c.put("show_particles", nbt::byteTag(false));
-            c.put("show_icon", nbt::byteTag(e.showIcon));
-            effects.items.push_back(std::move(c));
-        }
-        tag.put("active_effects", std::move(effects));
-    }
     return tag;
 }
 

@@ -71,7 +71,7 @@ void ItemEntity::tick(ServerLevel& level) {
         move(level, vx, vy, vz);
         applyEffectsFromBlocks(level, oldX, oldY, oldZ);
         float friction = kAirDrag;
-        if (onGround) friction = kAirDrag * blocks::behaviour(blocks::blockOf(level.getBlockState(onPos(0.999999f)))).friction;
+        if (onGround) friction = kAirDrag * blocks::behaviour(blocks::blockOf(level.getBlockState(blockPosBelowThatAffectsMyMovement(level)))).friction;
         vx *= friction;
         vy *= kAirDrag;
         vz *= friction;
@@ -109,10 +109,18 @@ bool resists(const ItemStack& stack, std::string_view type) {
 
 bool ItemEntity::fireImmune() const { return resists(item, "minecraft:in_fire") || Entity::fireImmune(); }
 
-bool ItemEntity::hurt(ServerLevel& level, std::string_view type, float amount) {
-    // isInvulnerableToBase: fire damage to fire-immune entities
-    if (removed || (registries::hasTag("minecraft:damage_type", type, "minecraft:is_fire") && fireImmune())) return false;
-    if (resists(item, type)) return false;
+Component ItemEntity::name() const {
+    if (customName_) return Component::fromNbt(*customName_);
+    if (auto custom = items::componentValue(item, "minecraft:custom_name")) return Component::fromNbt(*custom);
+    if (auto itemName = items::effectiveComponent(item, "minecraft:item_name")) return Component::fromNbt(*itemName);
+    return Entity::name();
+}
+
+bool ItemEntity::hurt(ServerLevel& level, const DamageSource& source, float amount) {
+    if (isInvulnerableToBase(source)) return false;
+    // TODO with mobs: !mob_griefing && source.getEntity() instanceof Mob
+    if (resists(item, source.typeName())) return false; // !canBeHurtBy
+    syncVelocity = true; // markHurt
     health = static_cast<int>(health - amount);
     if (health <= 0) {
         // ItemStack.onDestroyed: BlockItem (a container's items) / BundleItem (its contents) spill out

@@ -24,6 +24,8 @@ namespace mc {
 
 class ServerPlayer;
 class BlockEntityContainer;
+class Packet;
+struct Component;
 
 // Port of FlatLevelSource with the default "classic flat" layers.
 class FlatLevelSource {
@@ -42,6 +44,14 @@ public:
 private:
     std::vector<Layer> layers_;
     uint32_t biome_;
+};
+
+// A Holder<SoundEvent> as components hold it (SoundEvent.CODEC): a registered sound event's id,
+// or a direct event (sound_id, optional fixed range) that is sent inline.
+struct SoundRef {
+    int32_t id = -1;
+    std::string direct;
+    std::optional<float> range;
 };
 
 class ServerLevel {
@@ -99,6 +109,10 @@ public:
     std::function<void(Entity&)> onEntityAdded;
     // An entity leaves the level (removed or unloaded), before it's destroyed.
     std::function<void(Entity&)> onEntityRemoved;
+    // ServerChunkCache.sendToTrackingPlayers / sendToTrackingPlayersAndSelf: to the players that
+    // see the entity (and the entity itself, if it's a player). Set by the server.
+    std::function<void(const Entity&, const Packet&)> sendToTrackingPlayers = [](const Entity&, const Packet&) {};
+    std::function<void(const Entity&, const Packet&)> sendToTrackingPlayersAndSelf = [](const Entity&, const Packet&) {};
     // The overworld clock's total ticks: where the day timeline is (set by the server).
     std::function<int64_t()> dayTime = [] { return int64_t{0}; };
     // Level.getSkyDarken (15 - the sky light level; set by the server from the overworld clock).
@@ -153,6 +167,11 @@ public:
         return raw;
     }
     const std::vector<std::unique_ptr<Entity>>& entities() const { return entities_; }
+    // EntityType.create(tag) / loadEntityRecursive: the entity the tag ("id", "Pos", ...)
+    // describes, if it's a type simulated here (items, experience orbs, falling blocks).
+    std::unique_ptr<Entity> createEntity(const nbt::Compound& tag);
+    // Level.tryAddFreshEntityWithPassengers: false if an entity with that UUID is already there.
+    bool tryAddFreshEntity(std::unique_ptr<Entity>& entity);
     // Level.getEntitiesOfClass: live entities of type T whose box intersects `box`.
     template <class T>
     std::vector<T*> entitiesIn(const AABB& box) {
@@ -162,9 +181,20 @@ public:
         return out;
     }
     std::vector<ItemEntity*> itemsIn(const AABB& box) { return entitiesIn<ItemEntity>(box); }
+    // PlayerSpawnFinder.findSpawn: a random free spot on the surface within the respawn_radius
+    // game rule of `suggestion` (the world spawn), else the suggestion moved to free space.
+    BlockPos findPlayerSpawn(BlockPos suggestion);
+    // PlayerList.broadcastSystemMessage (death messages; set by the server).
+    std::function<void(const Component&)> broadcastSystemMessage;
+    // Level.getEntity: by entity id, players included.
+    Entity* getEntity(int id);
+    ServerPlayer* getPlayerByUUID(const UUID& uuid);
     void tickEntities();
     // Block collision boxes intersecting `box` (Level.getBlockCollisions), from loaded chunks only.
     std::vector<AABB> collisionBoxes(const AABB& box);
+    // CollisionGetter.findSupportingBlock: of the blocks colliding with `box`, the one whose centre
+    // is nearest to `from` (ties: the greatest position).
+    std::optional<BlockPos> findSupportingBlock(Vec3 from, const AABB& box);
     // Level.clip with ClipContext.Block.COLLIDER (and Fluid.SOURCE_ONLY if `sourceFluids`): the block the
     // segment hits first, if any.
     std::optional<BlockPos> clip(double fx, double fy, double fz, double tx, double ty, double tz, bool sourceFluids) {
@@ -173,8 +203,9 @@ public:
     }
     // Level.clip(ClipContext): the first block or fluid the segment hits (BlockHitResult), with the
     // block's collision or outline shape (ClipContext.Block) and the fluids ClipContext.Fluid picks.
-    enum class ClipBlock { Collider, Outline };
-    enum class ClipFluid { None, SourceOnly, Any };
+    // FallDamageResetting(Player): ClipContext.Block.FALLDAMAGE_RESETTING, for an entity (a player) falling
+    enum class ClipBlock { Collider, Outline, FallDamageResetting, FallDamageResettingPlayer };
+    enum class ClipFluid { None, SourceOnly, Any, Water };
     struct BlockHit {
         BlockPos pos;
         Direction direction; // the face hit
@@ -230,27 +261,16 @@ public:
     // Block.dropResources: loot table (with `tool`), plus container contents.
     void dropResources(BlockStateId state, BlockPos pos, const nbt::Compound* blockEntity, const ItemStack* tool, const ServerPlayer* breaker);
 
-    // Level.levelEvent, delivered by PlayerList to players within 64 blocks (except `exclude`).
-    struct LevelEvent {
-        int type;
-        BlockPos pos;
-        int data;
-        int excludeEntity;
-    };
-    void levelEvent(int type, BlockPos pos, int data, int excludeEntity = -1) { events_.push_back({type, pos, data, excludeEntity}); }
-    std::vector<LevelEvent> takeLevelEvents() { return std::exchange(events_, {}); }
+    // PlayerList.broadcast(except, x, y, z, range, dimension, packet): to the server's players
+    // closer than `range`, except the entity `excludeEntity`. Set by the server.
+    std::function<void(int excludeEntity, double x, double y, double z, double range, const Packet&)> broadcast =
+        [](int, double, double, double, double, const Packet&) {};
+
+    // Level.levelEvent: ClientboundLevelEventPacket to players within 64 blocks (except `exclude`).
+    void levelEvent(int type, BlockPos pos, int data, int excludeEntity = -1);
 
     // Level.playSound(except, x, y, z, sound, source, volume, pitch): ClientboundSoundPacket to
     // players within the sound's range (16 blocks, more for volume > 1), except `excludeEntity`.
-    struct Sound {
-        int32_t sound; // minecraft:sound_event id, or -1 for directSound
-        std::string directSound; // Holder.direct(SoundEvent.createVariableRangeEvent(id))
-        int source;    // SoundSource ordinal
-        double x, y, z;
-        float volume, pitch;
-        int64_t seed;
-        int excludeEntity;
-    };
     static constexpr int kSoundSourceRecords = 2;
     static constexpr int kSoundSourceBlocks = 4;
     static constexpr int kSoundSourcePlayers = 7;
@@ -258,22 +278,28 @@ public:
     void playBlockSound(int excludeEntity, BlockPos pos, int32_t sound, float volume, float pitch) {
         playSound(excludeEntity, pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, sound, kSoundSourceBlocks, volume, pitch);
     }
-    void playDirectSound(double x, double y, double z, std::string sound, int source, float volume, float pitch);
-    std::vector<Sound> takeSounds() { return std::exchange(sounds_, {}); }
+    // A direct sound event (Holder.direct(SoundEvent)): sent inline, with its fixed range if any.
+    void playDirectSound(int excludeEntity, double x, double y, double z, const std::string& sound, std::optional<float> range, int source,
+                         float volume, float pitch);
+    void playSound(int excludeEntity, double x, double y, double z, const SoundRef& sound, int source, float volume, float pitch) {
+        if (sound.id >= 0) playSound(excludeEntity, x, y, z, sound.id, source, volume, pitch);
+        else if (!sound.direct.empty()) playDirectSound(excludeEntity, x, y, z, sound.direct, sound.range, source, volume, pitch);
+    }
 
-    // ServerLevel.sendParticles for particle types without options: players within 32 blocks get
-    // ClientboundLevelParticlesPacket.
-    struct Particles {
-        int32_t type; // minecraft:particle_type id
-        double x, y, z;
-        float xDist, yDist, zDist, speed;
-        int count;
-    };
-    void sendParticles(std::string_view type, double x, double y, double z, int count, float xDist, float yDist, float zDist, float speed);
-    std::vector<Particles> takeParticles() { return std::exchange(particles_, {}); }
+    // ServerLevel.sendParticles: players within 32 blocks get ClientboundLevelParticlesPacket.
+    // `options`: the particle type's options as encoded on the network (a block particle's state).
+    void sendParticles(std::string_view type, double x, double y, double z, int count, float xDist, float yDist, float zDist, float speed,
+                       std::vector<uint8_t> options = {});
+    // ... with a speed per axis and a ClientboundLevelParticlesPacket.RandomizationType (0 default,
+    // 1 alternative, 2 alternative with speed)
+    void sendParticles(std::string_view type, double x, double y, double z, int count, float xDist, float yDist, float zDist, float xSpeed,
+                       float ySpeed, float zSpeed, int randomization, std::vector<uint8_t> options = {});
+    // Level.mayInteract: whether the entity may change the block there (players: spawn
+    // protection and the world border).
+    bool mayInteract(const Entity* entity, BlockPos pos);
 
-    // Level.blockEvent: run at the end of the tick (BlockBehaviour.triggerEvent) and, if it did
-    // something, sent to players within 64 blocks (ClientboundBlockEventPacket).
+    // Level.blockEvent: run during the next tick (BlockBehaviour.triggerEvent) and, if it did
+    // something, sent at once to players within 64 blocks (ClientboundBlockEventPacket).
     struct BlockEvent {
         BlockPos pos;
         uint32_t block;
@@ -281,10 +307,9 @@ public:
     };
     // (The queue is a linked hash set: an event already waiting isn't queued twice.)
     void blockEvent(BlockPos pos, uint32_t block, int b0, int b1);
-    // ServerLevel.runBlockEvents, until the queue is empty (events may queue more); the ones that
-    // should reach clients are kept for takeBlockEvents. Events in chunks that don't tick wait.
+    // ServerLevel.runBlockEvents, until the queue is empty (events may queue more). Events in
+    // chunks that don't tick wait.
     void runBlockEvents();
-    std::vector<BlockEvent> takeBlockEvents() { return std::exchange(sentBlockEvents_, {}); }
     // ServerLevel.isHandlingTick: scheduled ticks, random ticks and block events are running.
     bool isHandlingTick() const { return handlingTick_; }
     void setHandlingTick(bool v) { handlingTick_ = v; }
@@ -353,8 +378,6 @@ public:
         std::vector<BlockPos> positions;
     };
     std::vector<SectionChanges> takeChanges();
-    // Positions where a falling block landed this tick (ClientboundAddTransientBlockPacket).
-    std::vector<BlockPos> transientBlocks;
     // Level.sendBlockUpdated: clients get the block (and its block entity data) again.
     void sendBlockUpdated(BlockPos pos) { markChanged(pos); }
     // Level.blockEntityChanged: the chunk needs saving (clients aren't told).
@@ -449,11 +472,8 @@ private:
     LegacyRandom levelRandom_{static_cast<int64_t>((static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}())};
     int32_t randValue_ = static_cast<int32_t>(std::random_device{}());
     std::vector<std::unique_ptr<Entity>> entities_;
-    std::vector<LevelEvent> events_;
-    std::vector<Sound> sounds_;
-    std::vector<Particles> particles_;
     int64_t obfuscatedSeed_ = 0;
-    std::vector<BlockEvent> blockEvents_, sentBlockEvents_;
+    std::vector<BlockEvent> blockEvents_;
     bool handlingTick_ = false;
     // Level.blockEntityTickers: (position, wrapper id) in the order they were added; a wrapper is
     // live while tickerAt_ maps its position to it (LevelChunk.tickersInLevel).

@@ -21,6 +21,9 @@ struct Component {
     // Style events (NBT form only): click_event, hover_event as their codec output, insertion.
     std::optional<nbt::Compound> clickEvent, hoverEvent;
     std::optional<std::string> insertion;
+    // A primitive translation argument (TranslatableContents.ARG_CODEC: a Java Integer, Long,
+    // Float, Double or Boolean), encoded as itself rather than as a component.
+    std::optional<nbt::Tag> value;
 
     static Component literal(std::string s) {
         Component c;
@@ -28,6 +31,17 @@ struct Component {
         return c;
     }
     static Component empty() { return {}; }
+    // Primitive arguments, typed as the Java value vanilla passes (int, long, float, double, boolean).
+    static Component ofInt(int32_t v) { return primitive(nbt::Tag(v)); }
+    static Component ofLong(int64_t v) { return primitive(nbt::Tag(v)); }
+    static Component ofFloat(float v) { return primitive(nbt::Tag(v)); }
+    static Component ofDouble(double v) { return primitive(nbt::Tag(v)); }
+    static Component ofBool(bool v) { return primitive(nbt::Tag(static_cast<int8_t>(v))); }
+    static Component primitive(nbt::Tag v) {
+        Component c;
+        c.value = std::move(v);
+        return c;
+    }
     static Component translatable(std::string key, std::vector<Component> args = {}) {
         Component c;
         c.translate = std::move(key);

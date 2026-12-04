@@ -4,6 +4,10 @@
 #include <random>
 
 #include "server/level/server_level.hpp"
+#include "network/connection.hpp"
+#include "generated/packet_ids.hpp"
+#include "server/level/server_player.hpp"
+#include "world/damagesource/damage_source.hpp"
 #include "world/entity/item_entity.hpp"
 #include "world/level/block/block_behaviour.hpp"
 #include "world/level/levelgen/block_predicate.hpp"
@@ -66,13 +70,33 @@ void FallingBlockEntity::spawnItem(ServerLevel& level) { // Entity.spawnAtLocati
     if (ItemEntity* e = ItemEntity::spawn(level, x, y, z, ItemStack(item, 1), level.random())) e->pickupDelay = ItemEntity::kDefaultPickupDelay;
 }
 
-// FallingBlockEntity.causeFallDamage: only anvils care (they chip); hurting entities needs mobs.
-void FallingBlockEntity::causeFallDamage(ServerLevel& level) {
-    if (!hurtEntities) return;
+Component FallingBlockEntity::name() const {
+    if (customName()) return Entity::name();
+    std::string id(gen::kBlocks[bs::blockOf(blockState)].name); // Block.getName
+    return Component::translatable("entity.minecraft.falling_block_type", {Component::translatable("block." + id.replace(id.find(':'), 1, "."))});
+}
+
+// FallingBlockEntity.causeFallDamage: hurts the living entities it lands in; anvils chip.
+bool FallingBlockEntity::causeFallDamage(ServerLevel& level, double fallDistance, float /*damageModifier*/, const DamageSource& /*source*/) {
+    if (!hurtEntities) return false;
     int distance = static_cast<int>(std::ceil(fallDistance - 1.0));
-    if (distance < 0) return;
+    if (distance < 0) return false;
     float damage = std::min(static_cast<float>(std::floor(distance * fallDamagePerDistance)), static_cast<float>(fallDamageMax));
-    // TODO: damage the living entities inside (players take fall damage from anvils).
+    // Fallable.getFallDamageSource
+    uint32_t block = bs::blockOf(blockState);
+    DamageSource source = DamageSource::by(bs::isInstance(block, "AnvilBlock")              ? "minecraft:falling_anvil"
+                                           : bs::isInstance(block, "PointedDripstoneBlock") ? "minecraft:falling_stalactite"
+                                                                                            : "minecraft:falling_block",
+                                           this);
+    // EntitySelector.NO_CREATIVE_OR_SPECTATOR and LIVING_ENTITY_STILL_ALIVE (TODO: vanilla's
+    // section order; here other entities come before players)
+    std::vector<LivingEntity*> victims;
+    AABB box = boundingBox();
+    for (LivingEntity* e : level.entitiesIn<LivingEntity>(box))
+        if (e->isAlive()) victims.push_back(e);
+    for (ServerPlayer* p : level.players())
+        if (p->isAlive() && !p->isSpectator() && p->gameMode != GameType::Creative && p->boundingBox().intersects(box)) victims.push_back(p);
+    for (LivingEntity* e : victims) e->hurt(level, source, damage);
     if (bs::stateHasTag(blockState, "minecraft:anvil") && damage > 0.0f &&
         std::uniform_real_distribution<float>(0.0f, 1.0f)(level.random()) < 0.05f + distance * 0.05f) {
         uint32_t b = bs::blockOf(blockState);
@@ -81,6 +105,7 @@ void FallingBlockEntity::causeFallDamage(ServerLevel& level) {
         else if (b == gen::block::CHIPPED_ANVIL) blockState = bs::setValue(bs::defaultState(gen::block::DAMAGED_ANVIL), "facing", facing);
         else cancelDrop = true;
     }
+    return false;
 }
 
 void FallingBlockEntity::tick(ServerLevel& level) {
@@ -92,14 +117,7 @@ void FallingBlockEntity::tick(ServerLevel& level) {
     time++;
     vy -= kGravity;
     double yBefore = y, xo = x, zo = z;
-    move(level, vx, vy, vz);
-    // Entity.checkFallDamage
-    if (onGround) {
-        if (fallDistance > 0) causeFallDamage(level);
-        fallDistance = 0;
-    } else if (y < yBefore) {
-        fallDistance -= y - yBefore;
-    }
+    move(level, vx, vy, vz); // (Entity.checkFallDamage: the block landed on calls causeFallDamage)
 
     BlockPos pos{static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::floor(z))};
     bool isConcrete = bs::isInstance(block, "ConcretePowderBlock");
@@ -131,9 +149,14 @@ void FallingBlockEntity::tick(ServerLevel& level) {
                     if (bs::hasProperty(blockState, "waterlogged") && (bs::flags(current) & bs::kWater))
                         blockState = bs::setBool(blockState, "waterlogged", true);
                     if (level.setBlock(pos, blockState)) {
-                        // (clients get the block with the other changes; ClientboundAddTransientBlockPacket smooths
-                        // the handover from entity to block and is sent by PlayerList with them)
-                        level.transientBlocks.push_back(pos);
+                        // The block at once to the players that see the entity (they get it again with
+                        // the tick's block changes), and ClientboundAddTransientBlockPacket for the handover.
+                        for (int id : {packets::play_cb::BLOCK_UPDATE, packets::play_cb::ADD_TRANSIENT_BLOCK}) {
+                            Packet p(id);
+                            p.writeBlockPos(pos.x, pos.y, pos.z);
+                            p.writeVarInt(static_cast<int32_t>(level.getBlockState(pos)));
+                            level.sendToTrackingPlayers(*this, p);
+                        }
                         removed = true;
                         block_behaviour::onLand(level, pos, blockState, current);
                         if (blockData) {

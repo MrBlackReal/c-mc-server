@@ -35,7 +35,8 @@ struct ItemStack {
 
     bool isEmpty() const { return item == 0 || count <= 0; }
     const gen::ItemInfo& info() const { return gen::kItems[item]; }
-    int maxStackSize() const { return info().maxStack; }
+    // getMaxStackSize: the minecraft:max_stack_size component (the item's default unless patched).
+    int maxStackSize() const;
     bool isStackable() const { return maxStackSize() > 1; }
 
     ItemStack copy() const { return *this; }

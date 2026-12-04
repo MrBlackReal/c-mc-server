@@ -132,7 +132,17 @@ public:
     void sendChatMessage(const chat::PlayerChatMessage& message, const chat::ChatTypeBound& chatType);
     void sendAbilities();
     void sendSystemMessage(const Component& message);
-    ServerPlayer& player() { return player_; }
+    ServerPlayer& player() { return *player_; }
+    // PlayerList.respawn: the connection now plays the new ServerPlayer.
+    void setPlayer(ServerPlayer& player);
+    // hasClientLoaded: the client said it's ready (or took too long) and isn't on the death screen.
+    bool hasClientLoaded() const { return !waitingForRespawn_ && clientLoadedTimeoutTimer_ <= 0; }
+    void markClientUnloadedAfterDeath() { waitingForRespawn_ = true; }
+    void restartClientLoadTimerAfterRespawn() {
+        waitingForRespawn_ = false;
+        clientLoadedTimeoutTimer_ = 60;
+    }
+    void resetPosition();
     // ServerGamePacketListenerImpl.sendPlayerChatMessage / sendDisguisedChatMessage
     void sendPlayerChatMessage(const chat::PlayerChatMessage& message, const chat::ChatTypeBound& chatType);
     void sendDisguisedChatMessage(const Component& content, const chat::ChatTypeBound& chatType);
@@ -189,14 +199,15 @@ private:
     // (game_item_use.cpp): so far buckets.
     void handleUseItem(ByteReader& in);
     UseResult useBucket(ItemStack& stack, int hand, ItemStack& transformedTo);
+    // Item.use for a minecraft:consumable item: eating and drinking (startConsuming).
+    void useConsumable(ItemStack& stack, int hand, const struct Consumable& consumable);
+    // Item.use for a swappable minecraft:equippable item (armor): swapped with what's worn there.
+    bool swapWithEquipmentSlot(ItemStack& inHand, int hand, const nbt::Compound& equippable);
     bool emptyBucketContents(uint8_t content, BlockPos pos, const std::optional<ServerLevel::BlockHit>& hit);
     nbt::Compound* blockEntityAt(BlockPos pos, std::string_view type);
     bool openBlockMenu(BlockPos pos, BlockStateId state);
     void giveOrDrop(ItemStack stack);
     // Beds (game_bed.cpp)
-    struct Vec3 {
-        double x, y, z;
-    };
 public:
     bool isDarkOutside();
     UseResult useBed(BlockPos pos, BlockStateId state);
@@ -204,7 +215,6 @@ public:
     void tickSleeping();
     void sendOverlay(const Component& message);
 private:
-    std::optional<Vec3> findStandUpPosition(BlockPos bed, Direction forward, float yaw);
     // Signs (game_sign.cpp)
     void handleSignUpdate(ByteReader& in);
     nbt::Compound* signAt(BlockPos pos);
@@ -216,28 +226,34 @@ private:
     UseResult useItemOnSign(ItemStack& stack, BlockPos pos, BlockStateId state);
     bool placeBlock(ItemStack& stack, BlockPos hitPos, Direction face, double hx, double hy, double hz);
 
-    void ackBlockChangesUpTo(int sequence) { player_.ackBlockChangesUpTo = std::max(player_.ackBlockChangesUpTo, sequence); }
+    void ackBlockChangesUpTo(int sequence) { player_->ackBlockChangesUpTo = std::max(player_->ackBlockChangesUpTo, sequence); }
     void sendBlockUpdate(BlockPos pos);
-    void swing(int hand, bool includeSelf);
-    ItemStack& itemInHand(int hand) { return hand == 0 ? player_.inventory.selectedItem() : player_.inventory.equipment(EquipmentSlot::OffHand); }
+    // Player.swingAndResetAttackStrength with the item's interact (or attack) animation.
+    void swing(int hand, bool includeSelf, const items::SwingAnimation& animation);
+    // handleAttack / handleInteract / handlePunch (game_interaction.cpp)
+    void handleAttack(ByteReader& in);
+    void handleInteract(ByteReader& in);
+    void handlePunch();
+    ItemStack& itemInHand(int hand) { return hand == 0 ? player_->inventory.selectedItem() : player_->inventory.equipment(EquipmentSlot::OffHand); }
 
-    ServerPlayer& player_;
+    ServerPlayer* player_; // (replaced on respawn: PlayerList.respawn makes a new ServerPlayer)
     int awaitingTeleport_ = 0;
     int teleportId_ = 0;
     // ServerGamePacketListenerImpl movement checks.
-    void resetPosition();
     void handlePlayerPositionChange(double x, double y, double z, float yRot, float xRot, bool onGround, bool horizontalCollision);
-    bool hasClientLoaded() const { return clientLoaded_ || clientLoadedTimeout_ <= 0; }
+    void handleClientCommand(ByteReader& in);
     int listenerTicks_ = 0;
     int awaitingTeleportTime_ = 0;
     double firstGoodX_ = 0, firstGoodY_ = 0, firstGoodZ_ = 0, lastGoodX_ = 0, lastGoodY_ = 0, lastGoodZ_ = 0;
     int receivedMovePacketCount_ = 0, knownMovePacketCount_ = 0;
     bool receivedPositionThisTick_ = false;
+    bool receivedMovementThisTick_ = false;
     bool clientIsFloating_ = false;
     int aboveGroundTickCount_ = 0;
-    bool verticalCollisionBelow_ = false;
-    bool clientLoaded_ = false;
-    int clientLoadedTimeout_ = 60;
+    int lastSupportedBlocksSend_ = 0;
+    void forceSendPlayerSupportBlocks();
+    bool waitingForRespawn_ = false;
+    int clientLoadedTimeoutTimer_ = 60;
     bool removed_ = false;
 };
 

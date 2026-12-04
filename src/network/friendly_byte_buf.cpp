@@ -83,6 +83,19 @@ int32_t ByteReader::readVarInt() {
     throw DecoderException("VarInt too big");
 }
 
+std::array<double, 3> ByteReader::readLpVec3() {
+    uint64_t lowest = readUnsignedByte();
+    if (lowest == 0) return {0.0, 0.0, 0.0};
+    uint64_t middle = readUnsignedByte();
+    uint64_t highest = static_cast<uint32_t>(readInt());
+    uint64_t buffer = highest << 16 | middle << 8 | lowest;
+    uint64_t scale = lowest & 3;
+    if (lowest & 4) scale |= (static_cast<uint64_t>(static_cast<uint32_t>(readVarInt()))) << 2;
+    auto unpack = [](uint64_t v) { return std::min(static_cast<double>(v & 32767), 32766.0) * 2.0 / 32766.0 - 1.0; };
+    double s = static_cast<double>(scale);
+    return {unpack(buffer >> 3) * s, unpack(buffer >> 18) * s, unpack(buffer >> 33) * s};
+}
+
 int64_t ByteReader::readVarLong() {
     uint64_t result = 0;
     for (int shift = 0; shift < 70; shift += 7) {

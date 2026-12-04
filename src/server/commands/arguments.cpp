@@ -1,4 +1,5 @@
 #include "server/commands/arguments.hpp"
+#include "world/level/storage/loot/loot_tables.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,8 @@
 #include "server/level/server_player.hpp"
 #include "server/minecraft_server.hpp"
 #include "world/entity/entity.hpp"
+#include "core/component/data_components.hpp"
+#include "world/item/item_logic.hpp"
 #include "world/level/block/block_behaviour.hpp"
 #include "util/mth.hpp"
 
@@ -51,6 +54,22 @@ bool compareNbt(const nbt::Tag* expected, const nbt::Tag* actual, bool partialLi
         return true;
     }
     return *expected == *actual;
+}
+
+// TagParser.parseAsArgument: any SNBT value.
+nbt::Tag readTagArgument(StringReader& reader) {
+    std::string_view rest = std::string_view(reader.getString()).substr(reader.getCursor());
+    size_t consumed = 0, errorPos = 0;
+    std::string message;
+    auto tag = nbt::parseSnbtPrefix(rest, consumed, &message, &errorPos);
+    if (!tag) {
+        reader.setCursor(reader.getCursor() + static_cast<int>(errorPos));
+        CommandSyntaxException e = errorAt(reader, "snbt.parser.invalid");
+        e.message = Component::literal(message); // (the packrat grammar's own messages aren't ported)
+        throw e;
+    }
+    reader.setCursor(reader.getCursor() + static_cast<int>(consumed));
+    return std::move(*tag);
 }
 
 // TagParser.parseCompoundAsArgument
@@ -96,11 +115,11 @@ std::any IntegerArgument::parse(StringReader& reader, const CommandSourceStack&)
     int32_t result = reader.readInt();
     if (result < min_) {
         reader.setCursor(start);
-        throw errorAt(reader, "argument.integer.low", {number(int64_t{min_}), number(int64_t{result})});
+        throw errorAt(reader, "argument.integer.low", {number(int32_t{min_}), number(int32_t{result})});
     }
     if (result > max_) {
         reader.setCursor(start);
-        throw errorAt(reader, "argument.integer.big", {number(int64_t{max_}), number(int64_t{result})});
+        throw errorAt(reader, "argument.integer.big", {number(int32_t{max_}), number(int32_t{result})});
     }
     return result;
 }
@@ -186,6 +205,8 @@ std::string readIdentifier(StringReader& reader) {
 
 std::any IdentifierArgument::parse(StringReader& reader, const CommandSourceStack&) const { return readIdentifier(reader); }
 
+std::any CompoundTagArgument::parse(StringReader& reader, const CommandSourceStack&) const { return readCompoundArgument(reader); }
+
 std::any ResourceArgument::parse(StringReader& reader, const CommandSourceStack&) const {
     std::string id = readIdentifier(reader);
     if (!registries::id(registry_, id)) throw errorAt(reader, "argument.resource.not_found", {lit(id), lit(registry_)});
@@ -206,7 +227,7 @@ std::any TimeArgument::parse(StringReader& reader, const CommandSourceStack&) co
     int factor = unit.empty() || unit == "t" ? 1 : unit == "s" ? 20 : unit == "d" ? 24000 : 0;
     if (factor == 0) throw errorAt(reader, "argument.time.invalid_unit");
     int32_t ticks = static_cast<int32_t>(std::floor(value * static_cast<float>(factor) + 0.5f)); // Math.round(float)
-    if (ticks < minimum_) throw errorAt(reader, "argument.time.tick_count_too_low", {number(int64_t{minimum_}), number(int64_t{ticks})});
+    if (ticks < minimum_) throw errorAt(reader, "argument.time.tick_count_too_low", {number(int32_t{minimum_}), number(int32_t{ticks})});
     return ticks;
 }
 
@@ -1014,7 +1035,7 @@ std::vector<NameAndId> GameProfileArgument::getGameProfiles(const CommandContext
 std::any MessageArgument::parse(StringReader& reader, const CommandSourceStack& source) const {
     // Message.parseText(reader, allowSelectors)
     if (reader.getRemainingLength() > 256)
-        throw error("argument.message.too_long", {number(int64_t{reader.getRemainingLength()}), number(int64_t{256})});
+        throw error("argument.message.too_long", {number(static_cast<int32_t>(reader.getRemainingLength())), number(256)});
     Message message;
     message.text = reader.getRemaining();
     if (!source.permissions.entitySelectors()) {
@@ -1229,6 +1250,594 @@ std::any BlockPredicateArgument::parse(StringReader& reader, const CommandSource
     p.nbt = b.nbt;
     return p;
 }
+
+// ---------------------------------------------------------------- items
+
+namespace {
+// ItemParser.readComponentType: a registered component that's saved (not transient).
+const components::ComponentType& readComponentType(StringReader& reader) {
+    if (!reader.canRead()) throw errorAt(reader, "arguments.item.component.expected");
+    int cursor = reader.getCursor();
+    std::string id = readIdentifier(reader);
+    const components::ComponentType* type = components::byName(id);
+    if (!type || !type->persistent) {
+        reader.setCursor(cursor);
+        throw errorAt(reader, "arguments.item.component.unknown", {lit(id)});
+    }
+    return *type;
+}
+} // namespace
+
+std::any ItemArgument::parse(StringReader& reader, const CommandSourceStack&) const {
+    ItemInput input;
+    int cursor = reader.getCursor();
+    std::string id = readIdentifier(reader);
+    auto item = registries::id("minecraft:item", id);
+    if (!item || (*item == 0 && id != "minecraft:air")) {
+        reader.setCursor(cursor);
+        throw errorAt(reader, "argument.item.id.invalid", {lit(id)});
+    }
+    input.item = *item;
+    if (!reader.canRead() || reader.peek() != '[') return input;
+    reader.expect('[');
+    std::vector<int32_t> visited;
+    auto visit = [&](const components::ComponentType& type) {
+        if (std::find(visited.begin(), visited.end(), type.id) != visited.end())
+            throw error("arguments.item.component.repeated", {lit(std::string(type.name))});
+        visited.push_back(type.id);
+    };
+    while (reader.canRead() && reader.peek() != ']') {
+        reader.skipWhitespace();
+        if (reader.canRead() && reader.peek() == '!') {
+            reader.skip();
+            const auto& type = readComponentType(reader);
+            visit(type);
+            input.components.emplace_back(std::string(type.name), std::nullopt);
+            reader.skipWhitespace();
+        } else {
+            const auto& type = readComponentType(reader);
+            visit(type);
+            reader.skipWhitespace();
+            reader.expect('=');
+            reader.skipWhitespace();
+            int valueCursor = reader.getCursor();
+            nbt::Tag value = readTagArgument(reader);
+            // componentType.codecOrThrow().parse: kept in the Codec's (normalised) form
+            std::optional<nbt::Tag> parsed;
+            std::string message = "Failed to parse component";
+            try {
+                nbt::Tag normalized = type.schema->normalize(value);
+                ByteWriter scratch; // validated by encoding it (throws with the message)
+                type.schema->write(scratch, normalized);
+                parsed = std::move(normalized);
+            } catch (const codec::CodecError& e) {
+                message = e.what(); // (DataFixerUpper's messages, where ours match them)
+            } catch (const std::exception&) {
+            }
+            if (!parsed) {
+                reader.setCursor(valueCursor);
+                throw errorAt(reader, "arguments.item.component.malformed", {lit(std::string(type.name)), lit(message)});
+            }
+            input.components.emplace_back(std::string(type.name), std::move(parsed));
+            reader.skipWhitespace();
+        }
+        if (!reader.canRead() || reader.peek() != ',') break;
+        reader.skip();
+        reader.skipWhitespace();
+        if (!reader.canRead()) throw errorAt(reader, "arguments.item.component.expected");
+    }
+    reader.expect(']');
+    return input;
+}
+
+ItemStack ItemInput::createItemStack(int count) const {
+    ItemStack stack(item, count);
+    for (const auto& [type, value] : components) {
+        if (value) items::setComponentValue(stack, type, *value);
+        else items::removeComponent(stack, type);
+    }
+    items::normalizeComponents(stack);
+    if (count > stack.maxStackSize())
+        throw error("arguments.item.overstacked", {lit(std::string(items::name(item))), Component::ofInt(stack.maxStackSize())});
+    // ItemStack.validateStrict (TODO: container and bundle contents' sizes)
+    if (items::hasComponent(stack, "minecraft:max_damage") && stack.maxStackSize() > 1)
+        throw error("arguments.item.malformed", {lit("Item cannot be both damageable and stackable")});
+    return stack;
+}
+
+// ---------------------------------------------------------------- item predicates
+
+namespace {
+// ErrorCollector.LongestOnly: only the errors stored at the furthest cursor are kept; the first of
+// them is what parsing fails with.
+struct LongestErrors {
+    int lastCursor = -1;
+    std::vector<CommandSyntaxException> entries;
+    void store(int cursor, CommandSyntaxException e) {
+        if (cursor > lastCursor) lastCursor = cursor, entries.clear();
+        if (cursor == lastCursor) entries.push_back(std::move(e));
+    }
+};
+
+// MinMaxBounds.Ints.CODEC: Codec.either({min, max}, a number); min must not exceed max. On failure
+// `error` gets DataFixerUpper's message.
+std::optional<IntBounds> intBoundsOf(const nbt::Tag& tag, std::string& error) {
+    IntBounds b;
+    if (const nbt::Compound* c = tag.asCompound()) {
+        for (const char* key : {"min", "max"}) {
+            const nbt::Tag* v = c->get(key);
+            if (!v) continue;
+            if (!v->isNumeric()) {
+                error = "Failed to parse either. First: Not a number; Second: Not a number";
+                return std::nullopt;
+            }
+            (std::string_view(key) == "min" ? b.min : b.max) = static_cast<int32_t>(v->asLong());
+        }
+    } else if (tag.isNumeric()) {
+        b.min = b.max = static_cast<int32_t>(tag.asLong());
+    } else {
+        error = "Failed to parse either. First: Not a map: " + nbt::toSnbt(tag) + "; Second: Not a number";
+        return std::nullopt;
+    }
+    if (b.min && b.max && *b.min > *b.max) { // validateSwappedBoundsInCodec
+        error = "Swapped bounds in range: " + std::to_string(*b.min) + " is higher than " + std::to_string(*b.max);
+        return std::nullopt;
+    }
+    return b;
+}
+
+// HolderSetCodec: one id, a list of ids, or "#tag" (ids without a namespace are minecraft's).
+std::optional<std::vector<std::string>> holderSetOf(const nbt::Tag& tag, std::string_view registry, std::string& error) {
+    std::vector<std::string> out;
+    auto qualify = [](std::string s) { return s.find(':') == std::string::npos ? "minecraft:" + s : s; };
+    auto one = [&](const std::string& s, bool tagAllowed) {
+        if (tagAllowed && s.starts_with('#')) {
+            std::string t = qualify(s.substr(1));
+            if (!registries::tagExists(registry, t)) {
+                error = "Missing tag: '" + t + "' in '" + std::string(registry) + "'";
+                return false;
+            }
+            for (auto e : loot::registryTagEntries(registry, t)) out.emplace_back(e);
+            return true;
+        }
+        std::string id = qualify(s);
+        if (!registries::id(registry, id)) {
+            error = "Failed to get element " + id; // (RegistryFixedCodec / HolderGetter)
+            return false;
+        }
+        out.push_back(id);
+        return true;
+    };
+    if (const std::string* s = tag.asString()) {
+        if (!one(*s, true)) return std::nullopt;
+    } else if (const nbt::List* l = tag.asList()) {
+        for (const auto& e : l->items) {
+            if (!e.asString()) {
+                error = "Not a string";
+                return std::nullopt;
+            }
+            if (!one(*e.asString(), false)) return std::nullopt;
+        }
+    } else {
+        error = "Not a string";
+        return std::nullopt;
+    }
+    return out;
+}
+
+// DataComponentPredicate types (DataComponentPredicates), decoded from SNBT; nullopt if malformed.
+// TODO: container, bundle_contents, firework_explosion, fireworks, writable_book_content,
+// written_book_content, attribute_modifiers, trim, jukebox_playable, villager/variant, and
+// potion_contents' effects.
+std::optional<ItemTest> componentPredicate(const std::string& type, const nbt::Tag& value, std::string& error) {
+    error = "Failed to parse predicate";
+    if (type == "minecraft:count") { // the pseudo predicate
+        auto bounds = intBoundsOf(value, error);
+        if (!bounds) return std::nullopt;
+        return [b = *bounds](const ItemStack& s) { return b.matches(s.count); };
+    }
+    if (type == "minecraft:damage") {
+        const nbt::Compound* c = value.asCompound();
+        if (!c) {
+            error = "Not a map: " + nbt::toSnbt(value);
+            return std::nullopt;
+        }
+        IntBounds durability, damage;
+        if (const nbt::Tag* t = c->get("durability")) {
+            auto b = intBoundsOf(*t, error);
+            if (!b) return std::nullopt;
+            durability = *b;
+        }
+        if (const nbt::Tag* t = c->get("damage")) {
+            auto b = intBoundsOf(*t, error);
+            if (!b) return std::nullopt;
+            damage = *b;
+        }
+        return [durability, damage](const ItemStack& s) {
+            auto d = items::effectiveComponent(s, "minecraft:damage");
+            if (!d) return false;
+            auto max = items::effectiveComponent(s, "minecraft:max_damage");
+            int dmg = static_cast<int>(d->asLong()), maxDamage = max ? static_cast<int>(max->asLong()) : 0;
+            return durability.matches(maxDamage - dmg) && damage.matches(dmg);
+        };
+    }
+    if (type == "minecraft:enchantments" || type == "minecraft:stored_enchantments") {
+        const nbt::List* list = value.asList();
+        if (!list) {
+            error = "Not a list";
+            return std::nullopt;
+        }
+        struct Entry {
+            std::optional<std::vector<std::string>> enchantments;
+            std::optional<IntBounds> levels;
+        };
+        std::vector<Entry> entries;
+        for (const auto& e : list->items) {
+            const nbt::Compound* c = e.asCompound();
+            if (!c) {
+                error = "Not a map: " + nbt::toSnbt(e);
+                return std::nullopt;
+            }
+            Entry entry;
+            if (const nbt::Tag* t = c->get("enchantments")) {
+                entry.enchantments = holderSetOf(*t, "minecraft:enchantment", error);
+                if (!entry.enchantments) return std::nullopt;
+            }
+            if (const nbt::Tag* t = c->get("levels")) {
+                entry.levels = intBoundsOf(*t, error);
+                if (!entry.levels) return std::nullopt;
+            }
+            entries.push_back(std::move(entry));
+        }
+        return [entries, type](const ItemStack& s) {
+            auto applied = items::effectiveComponent(s, type);
+            if (!applied) return false; // (SingleComponentItemPredicate)
+            const nbt::Compound* levels = applied->asCompound();
+            auto levelOf = [&](const std::string& id) { return levels ? levels->getInt(id) : 0; };
+            for (const Entry& e : entries) { // EnchantmentPredicate.containedIn
+                bool found = false;
+                if (e.enchantments) {
+                    for (const auto& id : *e.enchantments) {
+                        int level = levelOf(id);
+                        if (level > 0 && (!e.levels || e.levels->matches(level))) found = true;
+                    }
+                } else if (e.levels) {
+                    if (levels)
+                        for (const auto& [id, lv] : levels->entries)
+                            if (e.levels->matches(static_cast<int>(lv.asLong()))) found = true;
+                } else {
+                    found = levels && !levels->entries.empty();
+                }
+                if (!found) return false;
+            }
+            return true;
+        };
+    }
+    if (type == "minecraft:potion_contents") {
+        const nbt::Compound* c = value.asCompound();
+        if (!c || c->contains("effects")) return std::nullopt;
+        std::optional<std::vector<std::string>> potions;
+        if (const nbt::Tag* t = c->get("potions")) {
+            potions = holderSetOf(*t, "minecraft:potion", error);
+            if (!potions) return std::nullopt;
+        }
+        return [potions](const ItemStack& s) {
+            auto contents = items::effectiveComponent(s, "minecraft:potion_contents");
+            if (!contents) return false;
+            if (!potions) return true;
+            std::string potion;
+            if (const std::string* str = contents->asString()) potion = *str;
+            else if (const nbt::Compound* pc = contents->asCompound()) potion = pc->getString("potion");
+            return !potion.empty() && std::find(potions->begin(), potions->end(), potion) != potions->end();
+        };
+    }
+    if (type == "minecraft:custom_data") { // NbtPredicate (TagParser.LENIENT_CODEC: a compound or SNBT in a string)
+        nbt::Tag expected = value;
+        if (const std::string* str = value.asString()) {
+            size_t consumed = 0, errorPos = 0;
+            std::string message;
+            auto parsed = nbt::parseSnbtPrefix(*str, consumed, &message, &errorPos);
+            if (!parsed || consumed != str->size()) return std::nullopt;
+            expected = std::move(*parsed);
+        }
+        if (!expected.asCompound()) return std::nullopt;
+        return [expected](const ItemStack& s) {
+            auto data = items::effectiveComponent(s, "minecraft:custom_data");
+            nbt::Tag actual = data ? *data : nbt::Tag(nbt::Compound{});
+            return compareNbt(&expected, &actual, true);
+        };
+    }
+    return std::nullopt;
+}
+
+bool isPredicateType(const std::string& id) {
+    static constexpr std::string_view kTypes[] = {"minecraft:damage", "minecraft:enchantments", "minecraft:stored_enchantments",
+                                                  "minecraft:potion_contents", "minecraft:custom_data", "minecraft:container",
+                                                  "minecraft:bundle_contents", "minecraft:firework_explosion", "minecraft:fireworks",
+                                                  "minecraft:writable_book_content", "minecraft:written_book_content",
+                                                  "minecraft:attribute_modifiers", "minecraft:trim", "minecraft:jukebox_playable",
+                                                  "minecraft:villager/variant"};
+    return std::find(std::begin(kTypes), std::end(kTypes), id) != std::end(kTypes);
+}
+
+class ItemPredicateParser {
+public:
+    explicit ItemPredicateParser(StringReader& reader) : r_(reader) {}
+
+    // Grammar.parseForCommands
+    ItemTest parse() {
+        auto result = top();
+        if (result) return *result;
+        throw errors_.entries.empty() ? errorAt(r_, "argument.id.invalid") : errors_.entries.front();
+    }
+
+private:
+    StringReader& r_;
+    LongestErrors errors_;
+
+    struct Component {
+        std::string id;
+        const components::ComponentType* type = nullptr; // null: the "count" pseudo component
+    };
+    struct Predicate {
+        std::string id;
+        bool existence = false; // a component's existence (Unit codec)
+    };
+
+    CommandSyntaxException at(int cursor, std::string key, std::vector<mc::Component> args = {}) {
+        StringReader at(r_.getString());
+        at.setCursor(cursor);
+        return errorAt(at, std::move(key), std::move(args));
+    }
+
+    // StringReaderTerms.character
+    bool character(char c) {
+        r_.skipWhitespace();
+        int cursor = r_.getCursor();
+        if (r_.canRead() && r_.read() == c) return true;
+        errors_.store(cursor, at(cursor, "argument.literal.incorrect", {lit(std::string(1, c))}));
+        return false;
+    }
+
+    // ResourceLookupRule over IdentifierParseRule (Identifier.readNonEmpty): `validate` runs with the
+    // reader after the id; its errors are stored where the id starts.
+    template <class T>
+    std::optional<T> lookup(const std::function<T(const std::string&)>& validate) {
+        r_.skipWhitespace();
+        int mark = r_.getCursor();
+        std::optional<std::string> id;
+        auto allowed = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c == '/' || c == '.' || c == '-'; };
+        r_.skipWhitespace();
+        int start = r_.getCursor();
+        while (r_.canRead() && allowed(r_.peek())) r_.skip();
+        if (r_.getCursor() > start) {
+            r_.setCursor(start);
+            try {
+                id = readIdentifier(r_);
+            } catch (const CommandSyntaxException&) {
+            }
+        }
+        if (!id) {
+            errors_.store(mark, at(mark, "argument.id.invalid"));
+            return std::nullopt;
+        }
+        try {
+            return validate(*id);
+        } catch (CommandSyntaxException& e) {
+            errors_.store(mark, std::move(e));
+            return std::nullopt;
+        }
+    }
+
+    // TagParseRule (TagParser.parseAsArgument)
+    std::optional<nbt::Tag> tag() {
+        r_.skipWhitespace();
+        int mark = r_.getCursor();
+        try {
+            return readTagArgument(r_);
+        } catch (CommandSyntaxException& e) {
+            errors_.store(mark, std::move(e));
+            return std::nullopt;
+        }
+    }
+
+    // type: element_type | '#' ↑ tag_type | '*'. An empty ItemTest is "any".
+    std::optional<ItemTest> type() {
+        int mark = r_.getCursor();
+        auto element = lookup<ItemTest>([&](const std::string& id) -> ItemTest {
+            auto item = registries::id("minecraft:item", id);
+            if (!item) throw errorAt(r_, "argument.item.id.invalid", {lit(id)});
+            return [item = *item](const ItemStack& s) { return !s.isEmpty() && s.item == item; };
+        });
+        if (element) return element;
+        r_.setCursor(mark);
+        if (character('#')) {
+            auto tagged = lookup<ItemTest>([&](const std::string& id) -> ItemTest {
+                if (!registries::tagExists("minecraft:item", id)) throw errorAt(r_, "arguments.item.tag.unknown", {lit(id)});
+                return [id](const ItemStack& s) { return !s.isEmpty() && items::hasTag(s.item, id); };
+            });
+            if (tagged) return tagged;
+            r_.setCursor(mark);
+            return std::nullopt; // (cut)
+        }
+        r_.setCursor(mark);
+        if (character('*')) return ItemTest{};
+        r_.setCursor(mark);
+        return std::nullopt;
+    }
+
+    std::optional<Component> componentType() {
+        return lookup<Component>([&](const std::string& id) -> Component {
+            if (id == "minecraft:count") return {id, nullptr};
+            const components::ComponentType* type = components::byName(id);
+            if (!type || !type->persistent) throw errorAt(r_, "arguments.item.component.unknown", {lit(id)});
+            return {id, type};
+        });
+    }
+
+    std::optional<Predicate> predicateType() {
+        return lookup<Predicate>([&](const std::string& id) -> Predicate {
+            if (id == "minecraft:count" || isPredicateType(id)) return {id, false};
+            if (components::byName(id)) return {id, true};
+            throw errorAt(r_, "arguments.item.predicate.unknown", {lit(id)});
+        });
+    }
+
+    // createComponentTest / createPredicateTest
+    ItemTest componentTest(const Component& c, const std::optional<nbt::Tag>& value) {
+        if (!value) {
+            if (!c.type) return [](const ItemStack&) { return true; };
+            return [name = std::string(c.type->name)](const ItemStack& s) { return !s.isEmpty() && items::effectiveComponent(s, name).has_value(); };
+        }
+        if (!c.type) {
+            std::string message;
+            if (auto test = componentPredicate(c.id, *value, message)) return *test;
+            throw errorAt(r_, "arguments.item.component.malformed", {lit(c.id), lit(message)});
+        }
+        std::optional<nbt::Tag> expected;
+        std::string message = "Failed to parse component";
+        try {
+            nbt::Tag normalized = c.type->schema->normalize(*value);
+            ByteWriter scratch; // validated by encoding it (throws with the message)
+            c.type->schema->write(scratch, normalized);
+            expected = std::move(normalized);
+        } catch (const codec::CodecError& e) {
+            message = e.what(); // (DataFixerUpper's messages, where ours match them)
+        } catch (const std::exception&) {
+        }
+        if (expected)
+            return [name = std::string(c.type->name), expected = std::move(*expected)](const ItemStack& s) {
+                auto actual = s.isEmpty() ? std::nullopt : items::effectiveComponent(s, name);
+                return actual && *actual == expected;
+            };
+        throw errorAt(r_, "arguments.item.component.malformed", {lit(c.id), lit(message)});
+    }
+    ItemTest predicateTest(const Predicate& p, const nbt::Tag& value) {
+        if (p.existence) return [name = p.id](const ItemStack& s) { return !s.isEmpty() && items::effectiveComponent(s, name).has_value(); };
+        std::string message;
+        if (auto test = componentPredicate(p.id, value, message)) return *test;
+        throw errorAt(r_, "arguments.item.predicate.malformed", {lit(p.id), lit(message)});
+    }
+
+    // test: component_type '=' ↑ tag | predicate_type '~' ↑ tag | component_type
+    std::optional<ItemTest> test() {
+        int mark = r_.getCursor();
+        std::optional<Component> component;
+        std::optional<Predicate> predicate;
+        std::optional<nbt::Tag> value;
+        bool matched = false;
+        if ((component = componentType()) && character('=')) {
+            value = tag();
+            if (!value) {
+                r_.setCursor(mark);
+                return std::nullopt; // (cut)
+            }
+            matched = true;
+        }
+        if (!matched) {
+            r_.setCursor(mark);
+            component.reset();
+            if ((predicate = predicateType()) && character('~')) {
+                value = tag();
+                if (!value) {
+                    r_.setCursor(mark);
+                    return std::nullopt;
+                }
+                matched = true;
+            } else {
+                predicate.reset();
+            }
+        }
+        if (!matched) {
+            r_.setCursor(mark);
+            component = componentType();
+            if (!component) {
+                r_.setCursor(mark);
+                return std::nullopt;
+            }
+        }
+        try {
+            return predicate ? predicateTest(*predicate, *value) : componentTest(*component, value);
+        } catch (CommandSyntaxException& e) {
+            errors_.store(r_.getCursor(), std::move(e));
+            r_.setCursor(mark);
+            return std::nullopt;
+        }
+    }
+
+    // term: test | '!' negation
+    std::optional<ItemTest> term() {
+        int mark = r_.getCursor();
+        if (auto t = test()) return t;
+        r_.setCursor(mark);
+        if (character('!')) {
+            if (auto t = test()) return [t = *t](const ItemStack& s) { return !t(s); };
+        }
+        r_.setCursor(mark);
+        return std::nullopt;
+    }
+
+    // alternatives: term ('|' alternatives)?
+    std::optional<std::vector<ItemTest>> alternatives() {
+        auto first = term();
+        if (!first) return std::nullopt;
+        std::vector<ItemTest> out{*first};
+        int mark = r_.getCursor();
+        if (character('|')) {
+            if (auto rest = alternatives()) {
+                out.insert(out.end(), rest->begin(), rest->end());
+                return out;
+            }
+        }
+        r_.setCursor(mark);
+        return out;
+    }
+
+    // conditions: alternatives (',' conditions)?
+    std::optional<std::vector<ItemTest>> conditions() {
+        auto alts = alternatives();
+        if (!alts) return std::nullopt;
+        std::vector<ItemTest> out{[alts = *alts](const ItemStack& s) {
+            return std::any_of(alts.begin(), alts.end(), [&](const ItemTest& t) { return t(s); });
+        }};
+        int mark = r_.getCursor();
+        if (character(',')) {
+            if (auto rest = conditions()) {
+                out.insert(out.end(), rest->begin(), rest->end());
+                return out;
+            }
+        }
+        r_.setCursor(mark);
+        return out;
+    }
+
+    // top: type '[' ↑ conditions? ']' | type
+    std::optional<ItemTest> top() {
+        int mark = r_.getCursor();
+        auto combine = [](std::optional<ItemTest> type, std::vector<ItemTest> tests) -> ItemTest {
+            if (type && *type) tests.insert(tests.begin(), *type);
+            return [tests = std::move(tests)](const ItemStack& s) { return std::all_of(tests.begin(), tests.end(), [&](const ItemTest& t) { return t(s); }); };
+        };
+        if (auto t = type()) {
+            if (character('[')) {
+                std::vector<ItemTest> tests;
+                int condMark = r_.getCursor();
+                if (auto c = conditions()) tests = std::move(*c);
+                else r_.setCursor(condMark);
+                if (character(']')) return combine(t, std::move(tests));
+                r_.setCursor(mark);
+                return std::nullopt; // (cut)
+            }
+        }
+        r_.setCursor(mark);
+        if (auto t = type()) return combine(t, {});
+        r_.setCursor(mark);
+        return std::nullopt;
+    }
+};
+} // namespace
+
+std::any ItemPredicateArgument::parse(StringReader& reader, const CommandSourceStack&) const { return ItemPredicateParser(reader).parse(); }
 
 bool BlockInput::place(ServerLevel& level, BlockPos pos, int flags) const {
     BlockStateId placed = (flags & ServerLevel::kUpdateKnownShape) ? this->state : block_behaviour::updateFromNeighbourShapes(this->state, level, pos);

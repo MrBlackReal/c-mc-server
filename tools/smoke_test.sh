@@ -31,6 +31,6 @@ check bob.log "add_entity"                # Bob sees Alice
 check alice.log "add_entity"              # Alice sees Bob
 check alice.log "smoke test"              # chat reached Alice
 check alice.log "forget_level_chunk"      # chunk tracking follows movement
-check bob.log '"entity_position_sync": [1-9][0-9]'   # Alice's movement reaches Bob
+check bob.log '"move_entity_pos[a-z_]*": [1-9][0-9]'   # Alice's movement reaches Bob (ServerEntity delta moves)
 if [ $fail -ne 0 ]; then echo "--- server.log"; cat server.log; exit 1; fi
 echo "smoke test passed"

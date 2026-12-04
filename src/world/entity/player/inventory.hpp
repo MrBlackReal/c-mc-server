@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <optional>
+#include <string_view>
 
 #include "world/item/item_stack.hpp"
 
@@ -8,6 +10,17 @@ namespace mc {
 
 // EquipmentSlot ordinals, as used by ClientboundSetEquipmentPacket and ItemInfo::equipSlot.
 enum class EquipmentSlot : int8_t { MainHand = 0, OffHand = 1, Feet = 2, Legs = 3, Chest = 4, Head = 5 };
+// EquipmentSlot.getSerializedName ("mainhand", "offhand", "feet", "legs", "chest", "head") and
+// back; other names (body, saddle) give nothing.
+inline std::string_view equipmentSlotName(EquipmentSlot slot) {
+    static constexpr std::string_view kNames[] = {"mainhand", "offhand", "feet", "legs", "chest", "head"};
+    return kNames[static_cast<int>(slot)];
+}
+inline std::optional<EquipmentSlot> equipmentSlotByName(std::string_view name) {
+    for (int i = 0; i < 6; i++)
+        if (equipmentSlotName(static_cast<EquipmentSlot>(i)) == name) return static_cast<EquipmentSlot>(i);
+    return std::nullopt;
+}
 
 // Port of net.minecraft.world.entity.player.Inventory.
 class Inventory {

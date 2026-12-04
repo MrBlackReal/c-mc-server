@@ -54,7 +54,7 @@ ItemStack Slot::safeInsert(ItemStack stack, int amount) {
 }
 
 void placeItemBackInInventory(ServerPlayer& player, ItemStack stack) {
-    if (player.disconnected) { // AbstractContainerMenu.dropOrPlaceInInventory
+    if (player.disconnected || !player.isAlive()) { // AbstractContainerMenu.dropOrPlaceInInventory
         player.drop(std::move(stack), false);
         return;
     }

@@ -349,8 +349,8 @@ bool tickBeacon(ServerLevel& level, BlockPos pos, nbt::Compound& be) {
                 AABB box{x - range, y - range, z - range, x + 1 + range, y + 1 + range + level.info().height, z + 1 + range};
                 for (ServerPlayer* p : level.players()) {
                     if (!p->boundingBox().intersects(box)) continue;
-                    p->addEffect(*primary, {amplifier, duration, true, true, true});
-                    if (levels >= 4 && secondary && primary != secondary) p->addEffect(*secondary, {0, duration, true, true, true});
+                    p->addEffect(MobEffectInstance(*primary, duration, amplifier, true, true));
+                    if (levels >= 4 && secondary && primary != secondary) p->addEffect(MobEffectInstance(*secondary, duration, 0, true, true));
                 }
             }
             level.playBlockSound(-1, pos, registries::id("minecraft:sound_event", "minecraft:block.beacon.ambient").value_or(-1), 1.0f, 1.0f);

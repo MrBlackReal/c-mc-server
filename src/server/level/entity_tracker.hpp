@@ -2,7 +2,6 @@
 
 #include <map>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 #include "server/level/server_entity.hpp"
@@ -14,26 +13,24 @@ class MinecraftServer;
 class ServerPlayer;
 
 // The entity side of net.minecraft.server.level.ChunkMap: a TrackedEntity (with its ServerEntity)
-// per entity, and which players see it.
-//
-// TODO: players are tracked separately (PlayerList) until ServerPlayer is an Entity.
+// per entity, players included, and which players see it.
 class EntityTracker {
 public:
     explicit EntityTracker(MinecraftServer& server) : server_(server) {}
 
-    // ChunkMap.addEntity / removeEntity (the entity is still alive during removeEntity).
+    // ChunkMap.addEntity / removeEntity (the entity is still alive during removeEntity). A player
+    // also starts or stops seeing the other entities.
     void addEntity(Entity& entity);
     void removeEntity(Entity& entity);
-    // ChunkMap.addEntity / removeEntity for a player: pair what it can see, forget it everywhere.
-    void addPlayer(ServerPlayer& player);
-    void removePlayer(ServerPlayer& player);
     // ChunkMap.move: the player moved; every entity checks again whether it sees it.
     void move(ServerPlayer& player);
     // ChunkMap.tick: entities that changed section look for players again, and send their changes.
     void tick();
 
-    // ChunkMap.broadcast: to the players tracking `entity`.
-    void broadcast(const Entity& entity, const Packet& packet);
+    // ChunkMap.sendToTrackingPlayers / sendToTrackingPlayersAndSelf: to the players tracking
+    // `entity` (and to it, if it's a player).
+    void sendToTrackingPlayers(const Entity& entity, const Packet& packet);
+    void sendToTrackingPlayersAndSelf(const Entity& entity, const Packet& packet);
     bool isSeenBy(const Entity& entity, const ServerPlayer& player) const;
 
 private:
@@ -46,7 +43,7 @@ private:
     struct TrackedEntity : ServerEntity::Synchronizer {
         TrackedEntity(EntityTracker& tracker, Entity& entity, int range, int updateInterval, bool trackDelta);
         void sendToTrackingPlayers(const Packet& packet) override;
-        void sendToTrackingPlayersAndSelf(const Packet& packet) override { sendToTrackingPlayers(packet); } // (players aren't tracked here yet)
+        void sendToTrackingPlayersAndSelf(const Packet& packet) override;
         void broadcastRemoved();
         void removePlayer(ServerPlayer& player);
         void updatePlayer(ServerPlayer& player);
@@ -65,7 +62,6 @@ private:
 
     MinecraftServer& server_;
     std::map<int, std::unique_ptr<TrackedEntity>> entityMap_; // by entity id
-    std::unordered_map<const ServerPlayer*, SectionPos> playerSections_; // ServerPlayer.lastSectionPos
 };
 
 } // namespace mc

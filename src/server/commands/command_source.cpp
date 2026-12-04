@@ -36,35 +36,11 @@ double EntityRef::distanceToSqr(double px, double py, double pz) const {
     return dx * dx + dy * dy + dz * dz;
 }
 
-Component EntityRef::name() const {
-    if (player) return Component::literal(player->profile().name);
-    if (auto* item = dynamic_cast<ItemEntity*>(entity)) { // ItemEntity.getName: the stack's name
-        if (auto custom = items::componentValue(item->item, "minecraft:custom_name")) return Component::fromNbt(*custom);
-        if (auto name = items::effectiveComponent(item->item, "minecraft:item_name")) return Component::fromNbt(*name);
-    }
-    // EntityType.getDescription: "entity.<namespace>.<path>"
-    std::string_view id = entity->type();
-    size_t colon = id.find(':');
-    return Component::translatable("entity." + std::string(id.substr(0, colon)) + "." + std::string(id.substr(colon + 1)));
-}
+Component EntityRef::name() const { return player ? player->name() : entity->name(); }
 
 std::string EntityRef::plainName() const { return name().getString(); }
 
-Component EntityRef::displayName() const {
-    if (player) return player->displayName();
-    // (no teams) name with the entity tooltip and the UUID as insertion
-    Component c = name();
-    nbt::Compound hover;
-    hover.put("action", std::string("show_entity"));
-    hover.put("id", std::string(entity->type()));
-    UUID u = entity->uuid();
-    hover.put("uuid", std::vector<int32_t>{static_cast<int32_t>(u.most >> 32), static_cast<int32_t>(u.most), static_cast<int32_t>(u.least >> 32),
-                                           static_cast<int32_t>(u.least)});
-    hover.put("name", name().toNbt());
-    c.hoverEvent = std::move(hover);
-    c.insertion = u.toString();
-    return c;
-}
+Component EntityRef::displayName() const { return player ? player->displayName() : entity->displayName(); }
 
 // ---------------------------------------------------------------- CommandSourceStack
 

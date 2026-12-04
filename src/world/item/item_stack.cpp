@@ -18,6 +18,18 @@ bool ItemStack::sameDisk(const ItemStack& a, const ItemStack& b) {
     return wa.data() == wb.data();
 }
 
+int ItemStack::maxStackSize() const {
+    static const components::ComponentType* type = components::byName("minecraft:max_stack_size");
+    if (type)
+        for (const auto& c : components)
+            if (c.type == type->id) {
+                if (c.removed) return 1; // getOrDefault(MAX_STACK_SIZE, 1)
+                ByteReader in(c.value);
+                return in.readVarInt();
+            }
+    return info().maxStack;
+}
+
 ItemStack ItemStack::split(int n) {
     int take = std::min(n, count);
     ItemStack out = copyWithCount(take);

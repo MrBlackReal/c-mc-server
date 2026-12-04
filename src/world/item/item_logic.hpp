@@ -3,6 +3,7 @@
 #include <optional>
 #include <string_view>
 
+#include "network/chat/component.hpp"
 #include "world/item/item_stack.hpp"
 #include "world/level/block/block_state.hpp"
 
@@ -39,6 +40,15 @@ bool hasComponent(const ItemStack& stack, std::string_view type);
 // prototype's value, and removals of components it doesn't have, drop out of the patch.
 void normalizeComponents(ItemStack& stack);
 int enchantmentLevel(const ItemStack& stack, std::string_view enchantment);
+
+// ItemStack.getItemName (Item.getName(stack)): the item_name component, or what the item class
+// makes of the stack (potions by their contents, named player heads, coloured shields, lodestone
+// compasses).
+Component itemName(const ItemStack& stack);
+// ItemStack.getHoverName: the custom name (or a written book's title), else the item name.
+Component hoverName(const ItemStack& stack);
+// ItemStack.getDisplayName: "[name]" in the rarity's colour, showing the item on hover.
+Component displayName(const ItemStack& stack);
 
 // Durability (DataComponents.DAMAGE / MAX_DAMAGE).
 int maxDamage(const ItemStack& stack);

@@ -3,6 +3,7 @@
 #include <format>
 
 #include "generated/behaviour.hpp"
+#include "nbt/snbt.hpp"
 #include "util/json.hpp"
 
 namespace mc {
@@ -27,7 +28,20 @@ std::string jsonEscape(std::string_view s) {
     return out;
 }
 
+namespace {
+// String.valueOf of a primitive argument (a byte is a Boolean: NbtOps writes booleans as bytes).
+std::string primitiveString(const nbt::Tag& v) {
+    switch (v.type()) {
+    case nbt::TagType::Byte: return v.asLong() ? "true" : "false";
+    case nbt::TagType::Float: return nbt::javaFloatString(static_cast<float>(v.asDouble()));
+    case nbt::TagType::Double: return nbt::javaDoubleString(v.asDouble());
+    default: return std::to_string(v.asLong());
+    }
+}
+} // namespace
+
 nbt::Tag Component::toNbt() const {
+    if (value) return *value;
     bool styled = color || bold || italic || underlined || strikethrough || obfuscated;
     bool plain = !translate && !styled && extra.empty() && !clickEvent && !hoverEvent && !insertion;
     if (plain) return nbt::Tag(text); // ComponentSerialization encodes bare text as a string tag
@@ -36,11 +50,7 @@ nbt::Tag Component::toNbt() const {
         c.put("translate", *translate);
         if (!with.empty()) {
             nbt::List args{nbt::TagType::Compound, {}};
-            for (const auto& w : with) {
-                nbt::Tag t = w.toNbt();
-                if (t.type() == nbt::TagType::String) t = nbt::Compound{}.put("text", t);
-                args.items.push_back(std::move(t));
-            }
+            for (const auto& w : with) args.items.push_back(w.toNbt()); // (ListTag wraps a mixed list)
             c.put("with", std::move(args));
         }
         if (fallback) c.put("fallback", *fallback);
@@ -58,11 +68,7 @@ nbt::Tag Component::toNbt() const {
     if (insertion) c.put("insertion", *insertion);
     if (!extra.empty()) {
         nbt::List list{nbt::TagType::Compound, {}};
-        for (const auto& e : extra) {
-            nbt::Tag t = e.toNbt();
-            if (t.type() == nbt::TagType::String) t = nbt::Compound{}.put("text", t);
-            list.items.push_back(std::move(t));
-        }
+        for (const auto& e : extra) list.items.push_back(e.toNbt());
         c.put("extra", std::move(list));
     }
     return c;
@@ -70,7 +76,7 @@ nbt::Tag Component::toNbt() const {
 
 Component Component::fromNbt(const nbt::Tag& tag) {
     if (const std::string* s = tag.asString()) return literal(*s);
-    if (tag.isNumeric()) return literal(std::to_string(tag.asLong())); // (a primitive translation argument)
+    if (tag.isNumeric()) return primitive(tag); // (a primitive translation argument)
     if (const nbt::List* list = tag.asList()) { // a list is its first element with the rest appended
         if (list->items.empty()) return literal("");
         Component c = fromNbt(list->items[0]);
@@ -108,6 +114,7 @@ Component Component::fromNbt(const nbt::Tag& tag) {
 }
 
 std::string Component::toJson() const {
+    if (value) return primitiveString(*value); // (JsonOps: a number or boolean)
     std::string out = "{";
     if (translate) {
         out += "\"translate\":" + jsonEscape(*translate);
@@ -184,6 +191,7 @@ std::optional<std::string> formatTranslation(std::string_view pattern, const std
 } // namespace
 
 std::string Component::getString() const {
+    if (value) return primitiveString(*value);
     std::string out;
     if (!translate) {
         out = text;

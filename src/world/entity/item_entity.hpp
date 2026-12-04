@@ -21,6 +21,8 @@ public:
     static ItemEntity* spawn(ServerLevel& level, double x, double y, double z, ItemStack item, std::mt19937& random);
 
     void tick(ServerLevel& level) override;
+    double defaultGravity() const override { return 0.04; }
+    BlockPos blockPosBelowThatAffectsMyMovement(ServerLevel& level) const override { return onPos(level, 0.999999f); }
     nbt::Compound save() const override;
     // ItemEntity.setItem: a new stack (sent to clients as DATA_ITEM). `item` itself may also be
     // changed in place, as vanilla does with getItem() (picking part of it up): that isn't sent.
@@ -31,7 +33,8 @@ public:
     bool isMergable() const;
     // ItemEntity.hurtServer: fire, lava, ... take health away; at 0 it's destroyed (and a
     // shulker box or bundle spills its contents). Items resistant to the damage aren't hurt.
-    bool hurt(ServerLevel& level, std::string_view type, float amount) override;
+    bool hurt(ServerLevel& level, const DamageSource& source, float amount) override;
+    Component name() const override; // ItemEntity.getName: the stack's name
     bool fireImmune() const override; // also not hurt by minecraft:in_fire (netherite)
 
     ItemStack item; // the live stack (ItemEntity.getItem)

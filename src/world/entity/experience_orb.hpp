@@ -21,6 +21,9 @@ public:
     static int experienceValue(int maxValue);
 
     void tick(ServerLevel& level) override;
+    double defaultGravity() const override { return 0.03; }
+    BlockPos blockPosBelowThatAffectsMyMovement(ServerLevel& level) const override { return onPos(level, 0.999999f); }
+    int movementEmission() const override { return 0; } // NONE
     nbt::Compound save() const override;
     static std::unique_ptr<ExperienceOrb> load(int id, const nbt::Compound& tag);
 
@@ -32,7 +35,7 @@ public:
     int age = 0;
     int health = 5;
     // ExperienceOrb.hurtServer: loses health (fire, lava, ...); gone at 0.
-    bool hurt(ServerLevel& level, std::string_view type, float amount) override;
+    bool hurt(ServerLevel& level, const DamageSource& source, float amount) override;
     int count = 1;
 
 private:

@@ -269,13 +269,19 @@ bool entityPredicate(const Value& p, BlockContext& ctx) {
         if (key == "type") {
             if (!inHolderSet(v, "minecraft:entity_type", "minecraft:player")) return false;
         } else if (key == "flags") {
-            // EntityFlagsPredicate; players here are never burning, swimming, babies or gliding.
+            // EntityFlagsPredicate (players are never babies).
             bool inWater = blocks::flags(ctx.level.getBlockState(static_cast<int>(std::floor(e->x)), static_cast<int>(std::floor(e->y)),
                                                                   static_cast<int>(std::floor(e->z)))) & blocks::kWater;
             const std::pair<std::string_view, bool> actual[] = {
-                {"is_on_ground", e->onGround}, {"is_sneaking", e->sneaking}, {"is_sprinting", e->sprinting}, {"is_flying", e->flying},
-                {"is_in_water", inWater},      {"is_on_fire", false},        {"is_swimming", false},        {"is_baby", false},
-                {"is_fall_flying", false}};
+                {"is_on_ground", e->onGround},
+                {"is_sneaking", e->pose() == gen::pose::CROUCHING}, // isCrouching
+                {"is_sprinting", e->isSprinting()},
+                {"is_flying", e->flying},
+                {"is_in_water", inWater},
+                {"is_on_fire", e->isOnFire()},
+                {"is_swimming", e->isSwimming()},
+                {"is_baby", false},
+                {"is_fall_flying", e->isFallFlying()}};
             for (const auto& [flag, want] : v.object()) {
                 bool known = false;
                 for (auto [name, have] : actual) {
@@ -305,11 +311,11 @@ bool entityPredicate(const Value& p, BlockContext& ctx) {
             // MobEffectsPredicate: {effect: {amplifier, duration, ambient, visible}}
             for (const auto& [effectId, want] : v.object()) {
                 auto id = registries::id("minecraft:mob_effect", effectId);
-                auto it = id ? e->effects.find(*id) : e->effects.end();
-                if (it == e->effects.end()) return false;
-                if (!inBounds(want["amplifier"], it->second.amplifier) || !inBounds(want["duration"], it->second.duration)) return false;
-                if (want.has("ambient") && want["ambient"].boolean() != it->second.ambient) return false;
-                if (want.has("visible") && want["visible"].boolean() != it->second.visible) return false;
+                const MobEffectInstance* effect = id ? e->effect(*id) : nullptr;
+                if (!effect) return false;
+                if (!inBounds(want["amplifier"], effect->amplifier) || !inBounds(want["duration"], effect->duration)) return false;
+                if (want.has("ambient") && want["ambient"].boolean() != effect->ambient) return false;
+                if (want.has("visible") && want["visible"].boolean() != effect->visible) return false;
             }
         } else {
             log::debug("unsupported entity predicate field {}", key);

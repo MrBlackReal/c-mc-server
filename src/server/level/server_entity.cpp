@@ -302,7 +302,24 @@ std::vector<Packet> ServerEntity::pairingData() {
         data.writeVarInt(entity_.id());
         SynchedEntityData::writeValues(data, trackedDataValues_);
     }
-    // TODO: attributes and equipment (LivingEntity), passengers and leashes, with those entities.
+    if (auto* living = dynamic_cast<LivingEntity*>(&entity_)) {
+        std::vector<AttributeInstance*> attributes = living->attributes().syncableAttributes();
+        if (!attributes.empty()) {
+            Packet& p = out.emplace_back(pk::UPDATE_ATTRIBUTES);
+            writeUpdateAttributes(p, entity_.id(), attributes);
+        }
+        auto slots = living->visibleEquipment();
+        if (!slots.empty()) {
+            Packet& p = out.emplace_back(pk::SET_EQUIPMENT);
+            p.writeVarInt(entity_.id());
+            for (size_t i = 0; i < slots.size(); i++) {
+                int slot = static_cast<int>(slots[i].first);
+                p.writeByte(static_cast<uint8_t>(i + 1 < slots.size() ? (slot | 0x80) : slot));
+                slots[i].second.write(p);
+            }
+        }
+    }
+    // TODO: passengers and leashes, with those entities.
     return out;
 }
 
@@ -315,7 +332,15 @@ void ServerEntity::sendDirtyEntityData() {
         SynchedEntityData::writeValues(data, packed);
         synchronizer_.sendToTrackingPlayersAndSelf(data);
     }
-    // TODO: dirty attributes (ClientboundUpdateAttributesPacket) for LivingEntity.
+    if (auto* living = dynamic_cast<LivingEntity*>(&entity_)) {
+        std::vector<AttributeInstance*>& attributes = living->attributes().attributesToSync();
+        if (!attributes.empty()) {
+            Packet p(pk::UPDATE_ATTRIBUTES);
+            writeUpdateAttributes(p, entity_.id(), attributes);
+            synchronizer_.sendToTrackingPlayersAndSelf(p);
+        }
+        attributes.clear();
+    }
 }
 
 } // namespace mc

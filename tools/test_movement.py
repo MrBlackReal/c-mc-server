@@ -78,13 +78,20 @@ def main():
 
     print("floating in survival: kicked after 80 ticks")
     fy = y
-    for _ in range(6):  # rise 3 blocks, half a block per tick
+    # Rise 6 blocks, half a block per tick. (Between packets the server lets the player fall from
+    # where the client put it: lower than the 3.92 blocks a tick it falls at most, that fall lands
+    # and counts as standing on something.)
+    for _ in range(12):
         fy += 0.5
         alice.move(x - 0.3, fy, z, on_ground=False)
         alice.pump(0.05)
     end = time.time() + 6
     while time.time() < end and alice.disconnect is None:
-        alice.move(x - 0.3, fy, z, on_ground=False)  # keep reporting the same spot, like a hovering client
+        try:
+            alice.move(x - 0.3, fy, z, on_ground=False)  # keep reporting the same spot, like a hovering client
+        except OSError:  # (closed after the kick: its disconnect packet is still to be read)
+            alice.safe_pump(0.5)
+            break
         alice.safe_pump(0.05)
     reason = str(alice.disconnect)
     check(alice.disconnect is not None and "multiplayer.disconnect.flying" in reason, f"kicked: {reason}")

@@ -195,10 +195,12 @@ def gen_behaviour():
     item_ids = {k: v["protocol_id"] for k, v in regs["minecraft:item"]["entries"].items()}
     sound_ids = {k: v["protocol_id"] for k, v in regs["minecraft:sound_event"]["entries"].items()}
 
-    hpp = ["#pragma once", "#include <cstdint>", "#include <span>", "#include <string_view>", "",
+    hpp = ["#pragma once", "#include <array>", "#include <cstdint>", "#include <span>", "#include <string_view>", "",
            "namespace mc::gen {",
            "// Per block state flags from tools/extractor (see BlockFlags in block_state.hpp).",
            "extern const std::span<const uint32_t> kStateFlags;",
+           "// A second set of per state flags: bit 0 BlockState.isSuffocating.",
+           "extern const std::span<const uint8_t> kStateFlags2;",
            "// Per block state fluid facts from tools/extractor (see FluidInfo in fluids.hpp).",
            "extern const std::span<const uint32_t> kStateFluid;",
            "// Shapes.mergedFaceOccludes(kShapes[a], kShapes[b], d): bit d (3D data value) of [a * kShapes.size() + b].",
@@ -230,6 +232,11 @@ def gen_behaviour():
            "    bool openByHand;             // BlockSetType.canOpenByHand (doors, trapdoors)",
            "    int8_t pushReaction;         // BlockState.getPistonPushReaction (PushReaction ordinal: 0 push_pull, 1 push,",
            "                                 // 2 popped, 3 immoveable, 4 ignore_entity)",
+           "    int32_t fallSound;           // SoundType.getFallSound",
+           "    float fallDistanceReduction; // Block.getFallDistanceReduction (beds)",
+           "    int32_t stepSound;           // SoundType.getStepSound",
+           "    float speedFactor, jumpFactor; // Block.getSpeedFactor / getJumpFactor (soul sand, honey)",
+           "    float bounceRestitution;     // Block.getBounceRestitution (slime blocks, beds)",
            "};",
            "struct InstrumentInfo { std::string_view name; int32_t sound; bool tunable, worksAboveNoteBlock, customSound; };",
            "extern const std::span<const InstrumentInfo> kInstruments; // NoteBlockInstrument, in enum order",
@@ -265,9 +272,24 @@ def gen_behaviour():
            "extern const std::span<const BlockBehaviourInfo> kBlockBehaviour; // by block id",
            "struct AttributeInfo { std::string_view name; double defaultValue, min, max; bool syncable; bool player; double playerBase; };",
            "extern const std::span<const AttributeInfo> kAttributes; // by minecraft:attribute id",
+           "namespace attribute { // minecraft:attribute ids"]
+    hpp += [f"inline constexpr int {ident(k)} = {v['protocol_id']};" for k, v in sorted(regs["minecraft:attribute"]["entries"].items(), key=lambda kv: kv[1]["protocol_id"])]
+    hpp += ["} // namespace attribute",
+           "namespace mob_effect { // minecraft:mob_effect ids"]
+    hpp += [f"inline constexpr int {ident(k)} = {v['protocol_id']};" for k, v in sorted(regs["minecraft:mob_effect"]["entries"].items(), key=lambda kv: kv[1]["protocol_id"])]
+    hpp += ["} // namespace mob_effect",
            "struct AttributeModifierInfo { int32_t attribute; std::string_view id; double amount; int8_t operation; std::string_view slot; };",
            "// MobEffect attribute modifiers at amplifier 0 (amount scales with amplifier + 1), by mob_effect id.",
            "extern const std::span<const std::span<const AttributeModifierInfo>> kEffectModifiers;",
+           "// Potion.getEffects (MobEffectInstance details), by minecraft:potion id.",
+           "struct PotionEffectInfo { int32_t effect; int32_t duration; int32_t amplifier; bool ambient, visible, showIcon; };",
+           "extern const std::span<const std::span<const PotionEffectInfo>> kPotionEffects;",
+           "// Potion.name by minecraft:potion id: what potion items are called (item.minecraft.potion.effect.<name>).",
+           "extern const std::span<const std::string_view> kPotionNames;",
+           "// MobEffectInstance.getParticleOptions: particle type id and, if it's a ColorParticleOption, its",
+           "// ARGB colour (hasColor), for a visible instance; [0] normal, [1] ambient. By mob_effect id.",
+           "struct EffectParticle { int32_t type; bool hasColor; int32_t color; };",
+           "extern const std::span<const std::array<EffectParticle, 2>> kEffectParticles;",
            "struct ItemInfo {",
            "    std::string_view itemClass;",
            "    int32_t block;      // BlockItem block, -1 if none",
@@ -302,6 +324,11 @@ def gen_behaviour():
     for i in range(0, len(flags), 16):
         cpp.append("    " + ", ".join(f"{f & 0xFFFFFFFF}u" for f in flags[i:i + 16]) + ",")
     cpp.append("};")
+    flags2 = ex["state_flags2"]
+    cpp.append("constexpr uint8_t flags2[] = {")
+    for i in range(0, len(flags2), 64):
+        cpp.append("    " + ",".join(map(str, flags2[i:i + 64])) + ",")
+    cpp.append("};")
     fluids = ex["state_fluid"]
     cpp.append("constexpr uint32_t stateFluid[] = {")
     for i in range(0, len(fluids), 16):
@@ -326,7 +353,9 @@ def gen_behaviour():
                                  f"{b.get('ignite_odds', 0)}, {b.get('burn_odds', 0)}, {cstr(b.get('xp_range', ''))}, "
                                  f"{'true' if b.get('ignited_by_lava') else 'false'}, {b.get('weather_age', -1)}, "
                                  f"{block_ids.get(b.get('weathers_to'), -1)}, {cstr(b.get('tree_grower', ''))}, {cstr(b.get('grows_into', ''))}, "
-                                 f"{b.get('redstone_param', 0)}, {str(b.get('arrows_press', False)).lower()}, {str(b.get('open_by_hand', True)).lower()}, {b.get('push_reaction', 0)}}},")
+                                 f"{b.get('redstone_param', 0)}, {str(b.get('arrows_press', False)).lower()}, {str(b.get('open_by_hand', True)).lower()}, {b.get('push_reaction', 0)}, "
+                                 f"{sound_ids[snd['fall']]}, {b.get('fall_distance_reduction', 0.0)}f, {sound_ids[snd['step']]}, "
+                                 f"{b.get('speed_factor', 1.0)}f, {b.get('jump_factor', 1.0)}f, {b.get('bounce_restitution', 0.0)}f}},")
     assert all(rows), "missing block behaviour"
     cpp += ["constexpr BlockBehaviourInfo blocks[] = {"] + rows + ["};"]
     for i, shape in enumerate(ex["shapes"]):
@@ -378,6 +407,27 @@ def gen_behaviour():
         cpp.append(f"constexpr AttributeModifierInfo effect{i}[] = {{{', '.join(parts)}}};")
         erefs[i] = f"effect{i}"
     cpp.append("constexpr std::span<const AttributeModifierInfo> effectMods[] = {" + ", ".join(erefs) + "};")
+    particle_ids = {k: v["protocol_id"] for k, v in regs["minecraft:particle_type"]["entries"].items()}
+    eparts = [None] * len(effect_ids)
+    for name, e in ex["effect_particles"].items():
+        part = lambda o: f"{{{particle_ids[o['type']]}, {str('color' in o).lower()}, {o.get('color', 0)}}}"
+        eparts[effect_ids[name]] = f"    std::array<EffectParticle, 2>{{{{{part(e['normal'])}, {part(e['ambient'])}}}}},"
+    cpp += ["constexpr std::array<EffectParticle, 2> effectParticles[] = {"] + eparts + ["};"]
+    potion_ids = {k: v["protocol_id"] for k, v in regs["minecraft:potion"]["entries"].items()}
+    prefs = ["{}"] * len(potion_ids)
+    for name, effects in ex["potions"].items():
+        if not effects:
+            continue
+        i = potion_ids[name]
+        parts = [f"{{{effect_ids[e['effect']]}, {e['duration']}, {e['amplifier']}, {str(e['ambient']).lower()}, "
+                 f"{str(e['visible']).lower()}, {str(e['show_icon']).lower()}}}" for e in effects]
+        cpp.append(f"constexpr PotionEffectInfo potion{i}[] = {{{', '.join(parts)}}};")
+        prefs[i] = f"potion{i}"
+    cpp.append("constexpr std::span<const PotionEffectInfo> potionEffects[] = {" + ", ".join(prefs) + "};")
+    pnames = [""] * len(potion_ids)
+    for name, base in ex["potion_names"].items():
+        pnames[potion_ids[name]] = base
+    cpp.append("constexpr std::string_view potionNames[] = {" + ", ".join(json.dumps(n) for n in pnames) + "};")
     def provider(v):  # a context provider reference or an inline one, as text
         return v if isinstance(v, str) else json.dumps(v)
 
@@ -426,10 +476,14 @@ def gen_behaviour():
             "const std::span<const InstrumentInfo> kInstruments{instruments};",
             "const std::span<const AttributeInfo> kAttributes{attributes};",
             "const std::span<const std::span<const AttributeModifierInfo>> kEffectModifiers{effectMods};",
+            "const std::span<const std::span<const PotionEffectInfo>> kPotionEffects{potionEffects};",
+            "const std::span<const std::string_view> kPotionNames{potionNames};",
+            "const std::span<const std::array<EffectParticle, 2>> kEffectParticles{effectParticles};",
             "const std::span<const uint32_t> kStateFlags{flags};",
             "const std::span<const uint32_t> kStateFluid{stateFluid};",
             "const std::span<const uint8_t> kShapeFaceOccludes{shapeFaceOccludes};",
             "const std::span<const BlockBehaviourInfo> kBlockBehaviour{blocks};",
+            "const std::span<const uint8_t> kStateFlags2{flags2};",
             "const std::span<const ItemInfo> kItems{items};",
             "const std::span<const std::span<const Box>> kShapes{shapes};",
             "const std::span<const uint16_t> kStateShape{stateShape};",
@@ -463,7 +517,7 @@ def gen_behaviour():
 
 def gen_entities():
     """entities.hpp/.cpp: entity types (size, attachments, tracking, default attributes), mob
-    categories and SynchedEntityData accessor ids."""
+    categories, poses and the player's per-pose sizes, and SynchedEntityData accessor ids."""
     ex = load("extracted.json")
     regs = load("registries.json")
     type_ids = {k: v["protocol_id"] for k, v in regs["minecraft:entity_type"]["entries"].items()}
@@ -506,6 +560,14 @@ def gen_entities():
             "namespace entity_type { // minecraft:entity_type ids"]
     hpp += [f"inline constexpr int {ident(name)} = {i};" for name, i in sorted(type_ids.items(), key=lambda kv: kv[1])]
     hpp += ["} // namespace entity_type",
+            "namespace pose { // Pose ids (DATA_POSE)"]
+    hpp += [f"inline constexpr int {ident(name)} = {i};" for name, i in sorted(ex["poses"].items(), key=lambda kv: kv[1])]
+    pd = ex["pose_dimensions"]
+    dims = lambda d: f"{f32(d['width'])}, {f32(d['height'])}, {f32(d['eye_height'])}, {b(d['fixed'])}"
+    hpp += ["} // namespace pose",
+            "struct PoseDimensions { int32_t pose; float width, height, eyeHeight; bool fixed; };",
+            f"inline constexpr PoseDimensions kLivingSleeping{{{ex['poses']['sleeping']}, {dims(pd['living_sleeping'])}}}; // LivingEntity.SLEEPING_DIMENSIONS",
+            "extern const std::span<const PoseDimensions> kAvatarPoses; // Avatar.POSES (players), by pose",
             "} // namespace mc::gen", "",
             "// SynchedEntityData accessors (EntityDataAccessor id, EntityDataSerializers id), by class and field.",
             "namespace mc::gen::entity_data {",
@@ -554,7 +616,10 @@ def gen_entities():
                    f"{b(t['serialize'])}, {b(t['spawn_far'])}, {t['tracking_range']}, {interval}, {b(t['track_deltas'])}, "
                    f"{b(t['peaceful'])}, {cstr(t['loot_table'])}, {cstr(t['immune_to'])}, {b('attributes' in t)}, {attrs}}},")
     assert all(rows), "missing entity type"
+    avatar = [f"    {{{ex['poses'][name]}, {dims(d)}}}," for name, d in pd["avatar"].items()]
+    cpp += ["constexpr PoseDimensions avatarPoses[] = {"] + avatar + ["};"]
     cpp += ["constexpr EntityTypeInfo types[] = {"] + rows + ["};", "} // namespace",
+            "const std::span<const PoseDimensions> kAvatarPoses{avatarPoses};",
             "const std::span<const MobCategoryInfo> kMobCategories{categories};",
             "const std::span<const EntityTypeInfo> kEntityTypes{types};", "} // namespace mc::gen", ""]
     write("entities.hpp", "\n".join(hpp))

@@ -22,7 +22,6 @@ namespace mc {
 namespace pk = packets::play_cb;
 
 namespace {
-using mth::packDegrees;
 
 int difficultyId(std::string_view name) {
     if (name == "peaceful") return 0;
@@ -109,22 +108,6 @@ void PlayerList::sendPlayerInfo(Connection& to, const std::vector<ServerPlayer*>
     to.send(p);
 }
 
-void PlayerList::sendAddEntity(Connection& to, const ServerPlayer& e) {
-    Packet p(pk::ADD_ENTITY);
-    p.writeVarInt(e.id());
-    p.writeUUID(e.profile().id);
-    p.writeVarInt(gen::entity_type::PLAYER);
-    p.writeDouble(e.x);
-    p.writeDouble(e.y);
-    p.writeDouble(e.z);
-    p.writeByte(0); // LpVec3 zero movement
-    p.writeByte(static_cast<uint8_t>(packDegrees(e.xRot)));
-    p.writeByte(static_cast<uint8_t>(packDegrees(e.yRot)));
-    p.writeByte(static_cast<uint8_t>(packDegrees(e.yRot)));
-    p.writeVarInt(0);
-    to.send(p);
-}
-
 void PlayerList::loadOps() {
     try {
         ops_.load();
@@ -154,6 +137,8 @@ void PlayerList::sendPlayerPermissionLevel(ServerPlayer& player) {
 }
 
 void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInformation info) {
+    auto oldProfile = server_.nameToIdCache().get(profile.id);
+    std::string oldName = oldProfile ? oldProfile->name : profile.name;
     server_.nameToIdCache().add({profile.id, profile.name});
     ServerLevel& level = server_.overworld();
     const auto& props = server_.properties();
@@ -185,17 +170,7 @@ void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInf
     login.writeBool(rules.getBool(GameRules::ReducedDebugInfo));
     login.writeBool(!rules.getBool(GameRules::ImmediateRespawn)); // show death screen
     login.writeBool(rules.getBool(GameRules::LimitedCrafting));
-    // CommonPlayerSpawnInfo
-    login.writeVarInt(registries::id("minecraft:dimension_type", level.dimensionType()).value_or(0));
-    login.writeUtf(level.dimension());
-    login.writeLong(level.obfuscatedSeed());
-    login.writeVarInt(static_cast<int>(player.gameMode));
-    login.writeVarInt(0);    // previous game type: none
-    login.writeBool(false);  // debug world
-    login.writeBool(level.isFlat());
-    login.writeBool(false);  // last death location
-    login.writeVarInt(0);    // portal cooldown
-    login.writeVarInt(level.seaLevel());
+    writeCommonSpawnInfo(login, player);
     login.writeBool(server_.usesAuthentication()); // online mode
     login.writeBool(server_.enforceSecureProfile()); // enforces secure chat
     conn.send(login);
@@ -222,14 +197,8 @@ void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInf
     std::vector<ServerPlayer*> all;
     for (auto& p : players_) all.push_back(p.get());
     sendPlayerInfo(conn, all);
-    for (auto& other : players_) {
-        if (other.get() == &player) continue;
-        sendPlayerInfo(other->connection(), {&player});
-        sendAddEntity(other->connection(), player);
-        sendAddEntity(conn, *other);
-        sendEquipment(conn, *other);
-    }
-    player.sentEquipment = {};
+    for (auto& other : players_)
+        if (other.get() != &player) sendPlayerInfo(other->connection(), {&player});
 
     Packet spawnPos(pk::SET_DEFAULT_SPAWN_POSITION);
     spawnPos.writeUtf(level.dimension());
@@ -240,9 +209,13 @@ void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInf
 
     sendTimeSync(conn, true);
     player.inventoryMenu->setSynchronizer(conn); // ServerPlayer.initInventoryMenu
-    // ServerPlayer.initInventoryMenu / onEnterCombat...: attributes and active effects.
-    player.syncAttributes(true);
-    for (auto [effect, e] : std::map(player.effects)) player.addEffect(effect, e);
+    // PlayerList.sendActivePlayerEffects
+    for (const auto& [id, effect] : player.activeEffects()) {
+        Packet p(pk::UPDATE_MOB_EFFECT);
+        p.writeVarInt(player.id());
+        effect.writeUpdatePacket(p, false);
+        conn.send(p);
+    }
 
     Packet waitForChunks(pk::GAME_EVENT);
     waitForChunks.writeByte(13); // LEVEL_CHUNKS_LOAD_START
@@ -250,37 +223,127 @@ void PlayerList::placeNewPlayer(Connection& conn, GameProfile profile, ClientInf
     conn.send(waitForChunks);
 
     player.updateChunkTracking(props.viewDistance);
-    entityTracker_.addPlayer(player); // (ChunkMap.addEntity for the player)
+    entityTracker_.addEntity(player); // ServerLevel.addNewPlayer -> ChunkMap.addEntity
 
     log::info("{}[/{}] logged in with entity id {} at ({:.1f}, {:.1f}, {:.1f})", player.profile().name, conn.remoteAddress(),
               player.id(), player.x, player.y, player.z);
-    broadcastSystemMessage(Component::translatable("multiplayer.player.joined", {Component::literal(player.profile().name)})
+    auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    broadcastSystemMessage((lower(player.profile().name) == lower(oldName)
+                                ? Component::translatable("multiplayer.player.joined", {player.displayName()})
+                                : Component::translatable("multiplayer.player.joined.renamed", {player.displayName(), Component::literal(oldName)}))
                                .withColor("yellow"));
+}
+
+void PlayerList::writeCommonSpawnInfo(Packet& p, ServerPlayer& player) {
+    // ServerPlayer.createCommonSpawnInfo
+    ServerLevel& level = player.level();
+    p.writeVarInt(registries::id("minecraft:dimension_type", level.dimensionType()).value_or(0));
+    p.writeUtf(level.dimension());
+    p.writeLong(level.obfuscatedSeed());
+    p.writeVarInt(static_cast<int>(player.gameMode));
+    p.writeVarInt(0);    // previous game type: none
+    p.writeBool(false);  // debug world
+    p.writeBool(level.isFlat());
+    p.writeBool(player.lastDeathLocation.has_value()); // GlobalPos
+    if (const auto& death = player.lastDeathLocation) {
+        p.writeUtf(death->first);
+        p.writeBlockPos(death->second.x, death->second.y, death->second.z);
+    }
+    p.writeVarInt(0);    // portal cooldown
+    p.writeVarInt(level.seaLevel());
+}
+
+ServerPlayer& PlayerList::respawn(ServerPlayer& old) {
+    // PlayerList.respawn(player, keepAllPlayerData=false): a new ServerPlayer for the connection,
+    // with the same entity id, restored from the old one.
+    ServerPlayer::RespawnTarget target = old.findRespawnPositionAndUseSpawnBlock(true);
+    ServerLevel& level = old.level();
+    auto it = std::find_if(players_.begin(), players_.end(), [&](const auto& p) { return p.get() == &old; });
+    std::unique_ptr<ServerPlayer> oldOwned = std::move(*it);
+    players_.erase(it);
+    if (!old.removed) { // removePlayerImmediately(player, KILLED)
+        old.triggerOnDeathMobEffects(level);
+        old.removeFromLevel(level);
+    }
+    Connection& conn = old.connection();
+    auto fresh = std::make_unique<ServerPlayer>(old.id(), old.profile(), level, conn, old.clientInfo);
+    ServerPlayer& player = *fresh;
+    player.restoreFrom(old, false);
+    if (!target.missingRespawnBlock) player.respawn = old.respawn; // copyRespawnPosition
+    player.x = target.pos.x, player.y = target.pos.y, player.z = target.pos.z; // snapTo
+    player.yRot = target.yaw, player.xRot = target.pitch;
+    player.setYHeadRot(player.yRot);
+    old.game->setPlayer(player);
+    if (target.missingRespawnBlock) {
+        Packet noBlock(pk::GAME_EVENT);
+        noBlock.writeByte(0); // NO_RESPAWN_BLOCK_AVAILABLE
+        noBlock.writeFloat(0.0f);
+        conn.send(noBlock);
+    }
+    Packet respawnPacket(pk::RESPAWN);
+    writeCommonSpawnInfo(respawnPacket, player);
+    respawnPacket.writeByte(0); // dataToKeep: nothing
+    conn.send(respawnPacket);
+    player.game->teleport(player.x, player.y, player.z, player.yRot, player.xRot);
+    const auto& spawn = level.spawn();
+    Packet spawnPos(pk::SET_DEFAULT_SPAWN_POSITION);
+    spawnPos.writeUtf(level.dimension());
+    spawnPos.writeBlockPos(spawn.x, spawn.y, spawn.z);
+    spawnPos.writeFloat(spawn.yaw);
+    spawnPos.writeFloat(spawn.pitch);
+    conn.send(spawnPos);
+    Packet difficulty(pk::CHANGE_DIFFICULTY);
+    difficulty.writeVarInt(difficultyId(server_.properties().difficulty));
+    difficulty.writeBool(false);
+    conn.send(difficulty);
+    Packet xp(pk::SET_EXPERIENCE);
+    xp.writeFloat(player.experienceProgress);
+    xp.writeVarInt(player.experienceLevel);
+    xp.writeVarInt(player.totalExperience);
+    conn.send(xp);
+    for (const auto& [id, effect] : player.activeEffects()) { // sendActivePlayerEffects
+        Packet p(pk::UPDATE_MOB_EFFECT);
+        p.writeVarInt(player.id());
+        effect.writeUpdatePacket(p, false);
+        conn.send(p);
+    }
+    // sendLevelInfo (no world border or weather yet)
+    sendTimeSync(conn, true);
+    conn.send(spawnPos);
+    Packet waitForChunks(pk::GAME_EVENT);
+    waitForChunks.writeByte(13); // LEVEL_CHUNKS_LOAD_START
+    waitForChunks.writeFloat(0);
+    conn.send(waitForChunks);
+    sendPlayerPermissionLevel(player);
+    players_.push_back(std::move(fresh));
+    player.updateChunkTracking(server_.properties().viewDistance); // ChunkMap.addEntity -> updatePlayerStatus
+    entityTracker_.addEntity(player); // ServerLevel.addRespawnedPlayer
+    player.inventoryMenu->setSynchronizer(conn); // initInventoryMenu
+    player.setHealth(player.health());
+    // (a respawn anchor's deplete sound: anchors don't work in the overworld)
+    updateSleepingPlayerList();
+    return player;
 }
 
 void PlayerList::remove(ServerPlayer& player) {
     UUID id = player.profile().id;
-    if (player.sleepingPos && player.game) player.game->stopSleepInBed(true, false); // ServerPlayer.disconnect
+    if (player.isSleeping() && player.game) player.game->stopSleepInBed(true, false); // ServerPlayer.disconnect
     save(player);
     // Player.remove: the crafting grid and an open menu are emptied into the world.
     player.disconnected = true;
     player.inventoryMenu->removed(player);
     if (player.containerMenu != player.inventoryMenu.get()) player.doCloseContainer();
-    int entityId = player.id();
-    std::string name = player.profile().name;
-    entityTracker_.removePlayer(player);
+    entityTracker_.removeEntity(player); // (ServerLevel.removePlayerImmediately -> ChunkMap.removeEntity)
     std::erase_if(players_, [&](const auto& p) { return p.get() == &player; });
     updateSleepingPlayerList(); // (onTrackingEnd)
 
     Packet removeInfo(pk::PLAYER_INFO_REMOVE);
     removeInfo.writeVarInt(1);
     removeInfo.writeUUID(id);
-    Packet removeEntity(pk::REMOVE_ENTITIES);
-    removeEntity.writeVarInt(1);
-    removeEntity.writeVarInt(entityId);
-    broadcastAll(removeEntity);
     broadcastAll(removeInfo);
-    broadcastSystemMessage(Component::translatable("multiplayer.player.left", {Component::literal(name)}).withColor("yellow"));
 }
 
 void PlayerList::broadcastAll(const Packet& packet, const ServerPlayer* except) {
@@ -332,16 +395,6 @@ void PlayerList::broadcastTime(bool fullClocks) {
     for (auto& p : players_) sendTimeSync(p->connection(), fullClocks);
 }
 
-void PlayerList::broadcastPlayerData(ServerPlayer& player) {
-    Packet p(pk::SET_ENTITY_DATA);
-    p.writeVarInt(player.id());
-    namespace d = gen::entity_data;
-    using SED = SynchedEntityData;
-    SED::writeValues(p, {{d::Entity::DATA_POSE.id, d::Entity::DATA_POSE.serializer, SED::varInt(player.sleepingPos ? 2 : 0)}, // Pose SLEEPING / STANDING
-                         {d::LivingEntity::SLEEPING_POS_ID.id, d::LivingEntity::SLEEPING_POS_ID.serializer, SED::optionalBlockPos(player.sleepingPos)}});
-    for (auto& other : players_) other->connection().send(p);
-}
-
 namespace {
 // SleepStatus.sleepersNeeded with players_sleeping_percentage 100.
 int sleepersNeeded(int active) { return std::max(1, static_cast<int>(std::ceil(active * 100 / 100.0f))); }
@@ -354,15 +407,15 @@ void PlayerList::updateSleepingPlayerList() {
     for (auto& p : players_) {
         if (p->gameMode == GameType::Spectator) continue;
         activePlayers_++;
-        if (p->sleepingPos) sleepingPlayers_++;
+        if (p->isSleeping()) sleepingPlayers_++;
     }
     bool changed = (oldSleeping > 0 || sleepingPlayers_ > 0) && (oldActive != activePlayers_ || oldSleeping != sleepingPlayers_);
     if (players_.empty() || !changed) return;
     // ServerLevel.announceSleepStatus
     Component message = sleepingPlayers_ >= sleepersNeeded(activePlayers_)
                             ? Component::translatable("sleep.skipping_night")
-                            : Component::translatable("sleep.players_sleeping", {Component::literal(std::to_string(sleepingPlayers_)),
-                                                                                 Component::literal(std::to_string(sleepersNeeded(activePlayers_)))});
+                            : Component::translatable("sleep.players_sleeping", {Component::ofInt(sleepingPlayers_),
+                                                                                 Component::ofInt(sleepersNeeded(activePlayers_))});
     for (auto& p : players_)
         if (p->game) p->game->sendOverlay(message);
 }
@@ -394,14 +447,6 @@ void PlayerList::broadcastLightChanges() {
 void PlayerList::broadcastBlockChanges() {
     ServerLevel& level = server_.overworld();
     broadcastLightChanges();
-    for (BlockPos pos : std::exchange(level.transientBlocks, {})) {
-        Packet p(pk::ADD_TRANSIENT_BLOCK);
-        p.writeBlockPos(pos.x, pos.y, pos.z);
-        p.writeVarInt(static_cast<int32_t>(level.getBlockState(pos)));
-        ChunkPos chunk{pos.x >> 4, pos.z >> 4};
-        for (auto& pl : players_)
-            if (pl->hasChunk(chunk)) pl->connection().send(p);
-    }
     for (const auto& change : level.takeChanges()) {
         std::optional<Packet> packet;
         if (change.positions.size() == 1) {
@@ -421,159 +466,29 @@ void PlayerList::broadcastBlockChanges() {
         for (auto& p : players_)
             if (p->hasChunk(change.chunk)) p->connection().send(*packet);
         // ChunkHolder.broadcastBlockEntityIfNeeded: block entities that override getUpdatePacket.
-        LevelChunk& chunk = level.getChunk(change.chunk);
         for (BlockPos pos : change.positions) {
-            auto* be = chunk.blockEntityAt(pos.x, pos.y, pos.z);
-            if (!be || blocks::blockOf(level.getBlockState(pos)) != be->blockAtLoad) continue;
-            std::string type = be->tag.getString("id");
-            if (!block_entity::sendsUpdates(type)) continue;
-            Packet data(pk::BLOCK_ENTITY_DATA);
-            data.writeBlockPos(pos.x, pos.y, pos.z);
-            data.writeVarInt(registries::id("minecraft:block_entity_type", type).value_or(0));
-            nbt::writeNetwork(data, nbt::Tag(block_entity::getUpdateTag(be->tag)));
+            auto data = blockEntityUpdatePacket(level, pos);
+            if (!data) continue;
             for (auto& p : players_)
-                if (p->hasChunk(change.chunk)) p->connection().send(data);
+                if (p->hasChunk(change.chunk)) p->connection().send(*data);
         }
     }
 }
 
-namespace {
-constexpr EquipmentSlot kEquipmentSlots[] = {EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
-                                             EquipmentSlot::Legs, EquipmentSlot::Chest, EquipmentSlot::Head};
-
-void writeEquipment(Packet& p, int entityId, const std::vector<std::pair<EquipmentSlot, ItemStack>>& slots) {
-    p.writeVarInt(entityId);
-    for (size_t i = 0; i < slots.size(); i++) {
-        int id = static_cast<int>(slots[i].first);
-        p.writeByte(static_cast<uint8_t>(i + 1 < slots.size() ? (id | 0x80) : id));
-        slots[i].second.write(p);
-    }
-}
-} // namespace
-
-void PlayerList::sendEquipment(Connection& to, const ServerPlayer& p) {
-    std::vector<std::pair<EquipmentSlot, ItemStack>> slots;
-    for (EquipmentSlot s : kEquipmentSlots) {
-        const ItemStack& item = const_cast<ServerPlayer&>(p).inventory.equipment(s);
-        if (!item.isEmpty()) slots.emplace_back(s, item);
-    }
-    if (slots.empty()) return;
-    Packet packet(pk::SET_EQUIPMENT);
-    writeEquipment(packet, p.id(), slots);
-    to.send(packet);
-}
-
-void PlayerList::broadcastEquipment(ServerPlayer& p) {
-    // LivingEntity.detectEquipmentUpdates -> ClientboundSetEquipmentPacket for changed slots.
-    std::vector<std::pair<EquipmentSlot, ItemStack>> changed;
-    for (EquipmentSlot s : kEquipmentSlots) {
-        ItemStack& now = p.inventory.equipment(s);
-        ItemStack& sent = p.sentEquipment[static_cast<int>(s)];
-        if (ItemStack::matches(now, sent)) continue;
-        sent = now;
-        changed.emplace_back(s, now);
-    }
-    if (changed.empty()) return;
-    Packet packet(pk::SET_EQUIPMENT);
-    writeEquipment(packet, p.id(), changed);
-    broadcastAll(packet, &p);
-}
-
-void PlayerList::touchItems(ServerPlayer& player) {
-    // Player.aiStep -> touch(entity) -> ItemEntity / ExperienceOrb.playerTouch
-    if (player.gameMode == GameType::Spectator) return;
-    ServerLevel& level = player.level();
-    for (ExperienceOrb* orb : level.entitiesIn<ExperienceOrb>(player.boundingBox().inflate(1.0, 0.5, 1.0))) {
-        if (orb->removed || player.takeXpDelay != 0) continue;
-        player.takeXpDelay = 2;
-        Packet take(pk::TAKE_ITEM_ENTITY); // Player.take
-        take.writeVarInt(orb->id());
-        take.writeVarInt(player.id());
-        take.writeVarInt(1);
-        entityTracker_.broadcast(*orb, take); // Player.take: ChunkMap.broadcast
-        orb->playerTouch(level, player);
-    }
-    for (ItemEntity* item : level.itemsIn(player.boundingBox().inflate(1.0, 0.5, 1.0))) {
-        // ItemEntity.playerTouch: the inventory takes from the entity's own stack, in place.
-        // Inventory.add is only true once all of it fit (a creative player's leftover is deleted),
-        // so a partial pickup sends nothing: no take packet, no entity data.
-        if (item->removed || item->pickupDelay != 0 || (item->target && !(*item->target == player.profile().id))) continue;
-        int orgCount = item->item.count;
-        bool added = player.inventory.add(item->item);
-        if (!added && player.hasInfiniteMaterials()) item->item = {}, added = true;
-        if (!added) continue;
-        Packet take(pk::TAKE_ITEM_ENTITY); // Player.take: to the item's trackers (ChunkMap.broadcast)
-        take.writeVarInt(item->id());
-        take.writeVarInt(player.id());
-        take.writeVarInt(orgCount);
-        entityTracker_.broadcast(*item, take);
-        if (item->item.isEmpty()) item->removed = true;
-    }
+std::optional<Packet> PlayerList::blockEntityUpdatePacket(ServerLevel& level, BlockPos pos) {
+    auto* be = level.getChunk({pos.x >> 4, pos.z >> 4}).blockEntityAt(pos.x, pos.y, pos.z);
+    if (!be || blocks::blockOf(level.getBlockState(pos)) != be->blockAtLoad) return std::nullopt;
+    std::string type = be->tag.getString("id");
+    if (!block_entity::sendsUpdates(type)) return std::nullopt;
+    Packet data(pk::BLOCK_ENTITY_DATA);
+    data.writeBlockPos(pos.x, pos.y, pos.z);
+    data.writeVarInt(registries::id("minecraft:block_entity_type", type).value_or(0));
+    nbt::writeNetwork(data, nbt::Tag(block_entity::getUpdateTag(be->tag)));
+    return data;
 }
 
 void PlayerList::tick() {
     int viewDistance = server_.properties().viewDistance;
-    broadcastBlockChanges();
-    for (const auto& ev : server_.overworld().takeLevelEvents()) {
-        Packet p(pk::LEVEL_EVENT);
-        p.writeInt(ev.type);
-        p.writeBlockPos(ev.pos.x, ev.pos.y, ev.pos.z);
-        p.writeInt(ev.data);
-        p.writeBool(false);
-        for (auto& pl : players_) {
-            if (pl->id() == ev.excludeEntity) continue;
-            double dx = ev.pos.x - pl->x, dy = ev.pos.y - pl->y, dz = ev.pos.z - pl->z;
-            if (dx * dx + dy * dy + dz * dz < 64.0 * 64.0) pl->connection().send(p);
-        }
-    }
-    for (const auto& ev : server_.overworld().takeBlockEvents()) {
-        Packet p(pk::BLOCK_EVENT);
-        p.writeBlockPos(ev.pos.x, ev.pos.y, ev.pos.z);
-        p.writeByte(static_cast<uint8_t>(ev.b0));
-        p.writeByte(static_cast<uint8_t>(ev.b1));
-        p.writeVarInt(static_cast<int32_t>(ev.block));
-        for (auto& pl : players_) {
-            double dx = ev.pos.x - pl->x, dy = ev.pos.y - pl->y, dz = ev.pos.z - pl->z;
-            if (dx * dx + dy * dy + dz * dz < 64.0 * 64.0) pl->connection().send(p);
-        }
-    }
-    for (const auto& snd : server_.overworld().takeSounds()) {
-        Packet p(pk::SOUND);
-        p.writeVarInt(snd.sound + 1); // Holder: registry id + 1, or 0 + the inline SoundEvent
-        if (snd.sound < 0) {
-            p.writeUtf(snd.directSound);
-            p.writeBool(false); // no fixed range
-        }
-        p.writeVarInt(snd.source);
-        p.writeInt(static_cast<int32_t>(snd.x * 8.0));
-        p.writeInt(static_cast<int32_t>(snd.y * 8.0));
-        p.writeInt(static_cast<int32_t>(snd.z * 8.0));
-        p.writeFloat(snd.volume);
-        p.writeFloat(snd.pitch);
-        p.writeLong(snd.seed);
-        double range = snd.volume > 1.0f ? 16.0 * snd.volume : 16.0; // SoundEvent.getRange
-        for (auto& pl : players_) {
-            if (pl->id() == snd.excludeEntity) continue;
-            double dx = snd.x - pl->x, dy = snd.y - pl->y, dz = snd.z - pl->z;
-            if (dx * dx + dy * dy + dz * dz < range * range) pl->connection().send(p);
-        }
-    }
-    for (const auto& pt : server_.overworld().takeParticles()) {
-        Packet p(pk::LEVEL_PARTICLES);
-        p.writeVarInt(pt.type);
-        p.writeBool(false); // overrideLimiter
-        p.writeBool(false); // alwaysShow
-        p.writeDouble(pt.x);
-        p.writeDouble(pt.y);
-        p.writeDouble(pt.z);
-        for (float f : {pt.xDist, pt.yDist, pt.zDist, pt.speed, pt.speed, pt.speed}) p.writeFloat(f);
-        p.writeVarInt(pt.count);
-        p.writeVarInt(0); // RandomizationType.DEFAULT
-        for (auto& pl : players_) {
-            double dx = pt.x - pl->x, dy = pt.y - pl->y, dz = pt.z - pl->z;
-            if (dx * dx + dy * dy + dz * dz < 32.0 * 32.0) pl->connection().send(p);
-        }
-    }
     // SignBlockEntity.tick: an editor who left or walked away may no longer send text.
     server_.overworld().tickSignEditors([&](BlockPos pos, int id) {
         for (auto& p : players_)
@@ -583,7 +498,7 @@ void PlayerList::tick() {
     // ServerLevel.tick: when enough players sleep long enough, the night is skipped.
     if (sleepingPlayers_ > 0 && sleepingPlayers_ >= sleepersNeeded(activePlayers_)) {
         int deep = 0;
-        for (auto& p : players_) deep += p->sleepingPos && p->sleepCounter >= 100; // Player.isSleepingLongEnough
+        for (auto& p : players_) deep += p->isSleeping() && p->sleepCounter >= 100; // Player.isSleepingLongEnough
         if (deep >= sleepersNeeded(activePlayers_)) {
             // ServerClockManager.moveToTimeMarker(overworld, wake_up_from_sleep: tick 0 of the 24000 day)
             if (auto* clock = server_.clockManager().byName("minecraft:overworld"); clock && server_.advanceTime()) {
@@ -596,58 +511,14 @@ void PlayerList::tick() {
             }
             sleepingPlayers_ = 0; // wakeUpAllPlayers
             for (auto& p : players_)
-                if (p->sleepingPos) p->game->stopSleepInBed(false, false);
+                if (p->isSleeping()) p->game->stopSleepInBed(false, false);
         }
-    }
-    for (auto& p : players_) {
-        p->tickExperience();
-        p->tickEffects();
-        p->syncAttributes(false);
-    }
-    for (auto& p : players_) {
-        // LivingEntity.aiStep -> applyEffectsFromBlocks: blocks the player is in react (pressure
-        // plates). (Simplified to the blocks around where the player is now.)
-        if (p->gameMode == GameType::Spectator || p->disconnected) continue;
-        AABB box = p->boundingBox().inflate(-1.0e-5, -1.0e-5, -1.0e-5);
-        ServerLevel& level = p->level();
-        for (int bx = static_cast<int>(std::floor(box.minX)); bx <= static_cast<int>(std::floor(box.maxX)); bx++)
-            for (int by = std::max(level.minY(), static_cast<int>(std::floor(box.minY))); by <= std::min(level.maxY(), static_cast<int>(std::floor(box.maxY))); by++)
-                for (int bz = static_cast<int>(std::floor(box.minZ)); bz <= static_cast<int>(std::floor(box.maxZ)); bz++) {
-                    BlockPos bp{bx, by, bz};
-                    if (!level.getChunkIfLoaded({bx >> 4, bz >> 4})) continue;
-                    BlockStateId st = level.getBlockState(bp);
-                    if (!blocks::isAir(st)) block_behaviour::redstone_blocks::entityInside(level, bp, st, box);
-                }
-    }
-    for (auto& p : players_) touchItems(*p);
-    for (auto& p : players_) {
-        // ServerPlayer.tick: the open menu's changes, and closing it when it's no longer valid.
-        p->containerMenu->broadcastChanges();
-        if (!p->containerMenu->stillValid(*p)) p->closeContainer();
-        broadcastEquipment(*p);
     }
     if (server_.tickCount() % 20 == 0) broadcastTime(false);
     for (auto& p : players_) {
+        if (p->removed) continue; // (dead and gone from the ChunkMap until it respawns)
         p->updateChunkTracking(viewDistance);
         p->chunkSender().sendNextChunks(*p);
-    }
-    // ServerEntity.sendChanges, simplified: absolute position sync whenever a player moved.
-    for (auto& p : players_) {
-        if (!p->consumeMoved()) continue;
-        Packet sync(pk::ENTITY_POSITION_SYNC);
-        sync.writeVarInt(p->id());
-        sync.writeVarInt(0); // PositionPath.Linear
-        sync.writeDouble(p->x);
-        sync.writeDouble(p->y);
-        sync.writeDouble(p->z);
-        sync.writeFloat(p->yRot);
-        sync.writeFloat(p->xRot);
-        sync.writeBool(p->onGround);
-        Packet head(pk::ROTATE_HEAD);
-        head.writeVarInt(p->id());
-        head.writeByte(static_cast<uint8_t>(packDegrees(p->yRot)));
-        broadcastAll(sync, p.get());
-        broadcastAll(head, p.get());
     }
     // Refresh tab-list latency every 30 seconds, like PlayerList.tick.
     if (server_.tickCount() % 600 == 0 && !players_.empty()) {

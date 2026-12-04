@@ -1,4 +1,5 @@
 #include "server/commands/commands.hpp"
+#include "world/effect/mob_effects.hpp"
 
 #include <cmath>
 #include <deque>
@@ -16,6 +17,8 @@
 #include "util/log.hpp"
 #include "util/mth.hpp"
 #include "world/entity/entity.hpp"
+#include "world/entity/item_entity.hpp"
+#include "world/item/item_logic.hpp"
 #include "world/level/block/block_behaviour.hpp"
 #include "world/timeline/timeline.hpp"
 
@@ -26,7 +29,8 @@ using namespace brigadier;
 namespace {
 
 Component lit(std::string s) { return Component::literal(std::move(s)); }
-Component num(int64_t v) { return Component::literal(std::to_string(v)); }
+Component num(int32_t v) { return Component::ofInt(v); }   // (a Java Integer argument)
+Component numL(int64_t v) { return Component::ofLong(v); } // (a Java Long argument)
 
 // Commands.hasPermission(level)
 Requirement perm(int level) {
@@ -47,11 +51,6 @@ Component effectName(int effect) {
     return Component::translatable("effect." + id.substr(0, id.find(':')) + "." + id.substr(id.find(':') + 1));
 }
 
-bool isInstantaneous(int effect) {
-    std::string_view id = registries::name("minecraft:mob_effect", effect);
-    return id == "minecraft:instant_health" || id == "minecraft:instant_damage" || id == "minecraft:saturation";
-}
-
 // CommandResponseTracker: counts the targets something happened to; one message names the target.
 struct ResponseTracker {
     int elementCount = 0, nonZeroCount = 0, total = 0;
@@ -67,29 +66,105 @@ struct ResponseTracker {
     }
 };
 
+// ---------------------------------------------------------------- give, clear
+
+// GiveCommand.giveItem
+int giveItem(const CommandSourceStack& source, const ItemInput& input, const std::vector<ServerPlayer*>& players, int count) {
+    ItemStack prototype = input.createItemStack(1);
+    int maxStackSize = prototype.maxStackSize();
+    int maxAllowedCount = maxStackSize * 100;
+    if (count > maxAllowedCount) throw error("commands.give.failed.toomanyitems", {num(maxAllowedCount), items::displayName(prototype)});
+    ResponseTracker tracker;
+    for (ServerPlayer* player : players) {
+        ServerLevel& level = player->level();
+        int remaining = count;
+        while (remaining > 0) {
+            int size = std::min(maxStackSize, remaining);
+            remaining -= size;
+            ItemStack copyToDrop = prototype.copyWithCount(size);
+            bool added = player->inventory.add(copyToDrop);
+            if (!added && player->hasInfiniteMaterials()) copyToDrop = {}, added = true; // (Inventory.add)
+            if (added && copyToDrop.isEmpty()) {
+                // A fake item that never gets picked up and despawns next tick (the pickup animation)
+                ItemEntity* drop = player->drop(prototype.copy(), false);
+                if (drop) {
+                    drop->pickupDelay = 32767; // makeFakeItem: setNeverPickUp, age = despawn time - 1
+                    drop->age = ItemEntity::kLifetime - 1;
+                }
+                auto& r = level.random();
+                std::uniform_real_distribution<float> f(0.0f, 1.0f);
+                float pitch = ((f(r) - f(r)) * 0.7f + 1.0f) * 2.0f;
+                level.playSound(-1, player->x, player->y, player->z, *registries::id("minecraft:sound_event", "minecraft:entity.item.pickup"),
+                                ServerLevel::kSoundSourcePlayers, 0.2f, pitch);
+                player->containerMenu->broadcastChanges();
+            } else if (ItemEntity* drop = player->drop(copyToDrop, false)) {
+                drop->pickupDelay = 0; // setNoPickUpDelay
+                drop->target = player->profile().id;
+            }
+        }
+        tracker.track(EntityRef::of(*player), 1);
+    }
+    if (tracker.onlyNonZero)
+        source.sendSuccess(Component::translatable("commands.give.success.single", {num(count), items::displayName(prototype), tracker.onlyNonZero->displayName()}), true);
+    else
+        source.sendSuccess(Component::translatable("commands.give.success.multiple", {num(count), items::displayName(prototype), num(tracker.nonZeroCount)}), true);
+    return tracker.total;
+}
+
+// ClearInventoryCommands.clearInventory: the items `test` accepts (all if it's empty); maxCount
+// -1 clears everything, 0 only counts.
+int clearInventory(const CommandSourceStack& source, const std::vector<ServerPlayer*>& players, const ItemTest& test, int maxCount) {
+    ResponseTracker tracker;
+    bool countingOnly = maxCount == 0;
+    for (ServerPlayer* player : players) {
+        // Inventory.clearOrCountMatchingItems: the inventory, the 2x2 crafting grid, the carried item
+        int count = 0;
+        auto clearOrCount = [&](ItemStack& stack) {
+            if (stack.isEmpty() || (test && !test(stack))) return;
+            if (countingOnly) {
+                count += stack.count;
+                return;
+            }
+            int left = maxCount - count;
+            int removed = left < 0 ? stack.count : std::min(left, stack.count);
+            stack.shrink(removed);
+            stack.clearIfEmpty();
+            count += removed;
+        };
+        for (int i = 0; i < 41; i++) clearOrCount(player->inventory.slot(i));
+        for (int i = 0; i < player->inventoryMenu->craftSlots.size(); i++) clearOrCount(player->inventoryMenu->craftSlots.item(i));
+        clearOrCount(player->containerMenu->carried);
+        tracker.track(EntityRef::of(*player), count);
+        if (!countingOnly) {
+            player->containerMenu->broadcastChanges();
+            player->inventoryMenu->slotsChanged(player->inventoryMenu->craftSlots);
+        }
+    }
+    if (tracker.total == 0) {
+        if (tracker.onlyElement) throw error("clear.failed.single", {tracker.onlyElement->displayName()});
+        throw error("clear.failed.multiple", {num(tracker.elementCount)});
+    }
+    std::string kind = countingOnly ? "test" : "success";
+    if (tracker.onlyNonZero)
+        source.sendSuccess(Component::translatable("commands.clear." + kind + ".single", {num(tracker.total), tracker.onlyNonZero->displayName()}), true);
+    else
+        source.sendSuccess(Component::translatable("commands.clear." + kind + ".multiple", {num(tracker.total), num(tracker.nonZeroCount)}), true);
+    return tracker.total;
+}
+
 int giveEffect(const CommandContext& c, std::optional<int> seconds, int amplifier, bool particles) {
     const CommandSourceStack& source = c.getSource();
     auto entities = EntityArgument::getEntities(c, "targets");
     int effect = effectId(c, "effect");
-    bool instant = isInstantaneous(effect);
+    bool instant = mob_effects::isInstantaneous(effect);
     // computeDurationInTicks
     int duration = seconds ? (instant ? *seconds : (*seconds == -1 ? -1 : *seconds * 20)) : (instant ? 1 : 600);
     ResponseTracker tracker;
     for (const EntityRef& e : entities) {
         if (!e.isLiving()) continue;
         ServerPlayer& p = *e.player;
-        ServerPlayer::EffectInstance inst;
-        inst.amplifier = amplifier;
-        inst.duration = duration;
-        inst.visible = particles;
-        inst.showIcon = true;
-        // LivingEntity.addEffect: a new effect, or MobEffectInstance.update taking over a weaker/shorter one
-        bool changed = true;
-        auto it = p.effects.find(effect);
-        if (it != p.effects.end() && (it->second.amplifier > amplifier ||
-                                      (it->second.amplifier == amplifier && (it->second.duration == -1 || (duration != -1 && it->second.duration >= duration)))))
-            changed = false;
-        if (changed) p.addEffect(effect, inst);
+        // EffectCommands.giveEffect: new MobEffectInstance(effect, duration, amplifier, false, particles)
+        bool changed = p.addEffect(MobEffectInstance(effect, duration, amplifier, false, particles)); // (the source entity only matters to advancements)
         tracker.track(e, changed ? 1 : 0);
     }
     if (tracker.nonZeroCount == 0) throw error("commands.effect.give.failed");
@@ -105,9 +180,7 @@ int clearEffects(const CommandSourceStack& source, const std::vector<EntityRef>&
     for (const EntityRef& e : entities) {
         if (!e.isLiving()) continue;
         ServerPlayer& p = *e.player;
-        bool any = !p.effects.empty();
-        for (auto [effect, inst] : std::map(p.effects)) p.removeEffect(effect);
-        tracker.track(e, any ? 1 : 0);
+        tracker.track(e, p.removeAllEffects() ? 1 : 0);
     }
     if (tracker.nonZeroCount == 0) throw error("commands.effect.clear.everything.failed");
     if (tracker.onlyNonZero)
@@ -122,9 +195,7 @@ int clearEffect(const CommandSourceStack& source, const std::vector<EntityRef>& 
     for (const EntityRef& e : entities) {
         if (!e.isLiving()) continue;
         ServerPlayer& p = *e.player;
-        bool had = p.hasEffect(effect);
-        if (had) p.removeEffect(effect);
-        tracker.track(e, had ? 1 : 0);
+        tracker.track(e, p.removeEffect(effect) ? 1 : 0);
     }
     if (tracker.nonZeroCount == 0) throw error("commands.effect.clear.specific.failed");
     if (tracker.onlyNonZero)
@@ -132,6 +203,58 @@ int clearEffect(const CommandSourceStack& source, const std::vector<EntityRef>& 
     else
         source.sendSuccess(Component::translatable("commands.effect.clear.specific.success.multiple", {effectName(effect), num(tracker.nonZeroCount)}), true);
     return tracker.total;
+}
+
+// ---------------------------------------------------------------- damage / kill
+
+Entity& entityOf(const EntityRef& e) { return e.player ? static_cast<Entity&>(*e.player) : *e.entity; }
+ServerLevel& levelOf(const EntityRef& e) { return e.player ? e.player->level() : *e.level; }
+
+// DamageCommand.damage
+int damageEntity(const CommandSourceStack& source, const EntityRef& target, float amount, const DamageSource& damage) {
+    if (!entityOf(target).hurt(levelOf(target), damage, amount)) throw error("commands.damage.invulnerable");
+    source.sendSuccess(Component::translatable("commands.damage.success", {Component::ofFloat(amount), target.displayName()}), true);
+    return 1;
+}
+
+NodeBuilder damageCommand() {
+    auto target = [](const CommandContext& c) { return EntityArgument::getEntity(c, "target"); };
+    auto amount = [](const CommandContext& c) { return c.get<float>("amount"); };
+    auto type = [](const CommandContext& c) { return damageTypeId(c.get<std::string>("damageType")); };
+    return literal("damage")
+        .require(perm(kLevelGamemasters))
+        .then(argument("target", EntityArgument::entity())
+                  .then(argument("amount", arg<FloatArgument>(0.0f))
+                            .executes([=](const CommandContext& c) { return damageEntity(c.getSource(), target(c), amount(c), damage_sources::generic()); })
+                            .then(argument("damageType", arg<ResourceArgument>("minecraft:damage_type"))
+                                      .executes([=](const CommandContext& c) { return damageEntity(c.getSource(), target(c), amount(c), DamageSource(type(c))); })
+                                      .then(literal("at").then(argument("location", arg<Vec3Argument>()).executes([=](const CommandContext& c) {
+                                          double x, y, z;
+                                          c.get<Coordinates>("location").getPosition(c.getSource(), x, y, z);
+                                          return damageEntity(c.getSource(), target(c), amount(c), DamageSource(type(c), nullptr, nullptr, Vec3{x, y, z}));
+                                      })))
+                                      .then(literal("by").then(argument("entity", EntityArgument::entity())
+                                                                   .executes([=](const CommandContext& c) {
+                                                                       Entity& by = entityOf(EntityArgument::getEntity(c, "entity"));
+                                                                       return damageEntity(c.getSource(), target(c), amount(c), DamageSource(type(c), &by, &by));
+                                                                   })
+                                                                   .then(literal("from").then(argument("cause", EntityArgument::entity()).executes([=](const CommandContext& c) {
+                                                                       Entity& by = entityOf(EntityArgument::getEntity(c, "entity"));
+                                                                       Entity& cause = entityOf(EntityArgument::getEntity(c, "cause"));
+                                                                       return damageEntity(c.getSource(), target(c), amount(c), DamageSource(type(c), &by, &cause));
+                                                                   }))))))));
+}
+
+// KillCommand.kill: Entity.kill (LivingEntity.kill: generic_kill damage, as much as a float holds)
+int killEntities(const CommandSourceStack& source, const std::vector<EntityRef>& targets) {
+    for (const EntityRef& e : targets) {
+        Entity& entity = entityOf(e);
+        if (auto* living = dynamic_cast<LivingEntity*>(&entity)) living->hurt(levelOf(e), damage_sources::genericKill(), std::numeric_limits<float>::max());
+        else entity.removed = true; // remove(KILLED)
+    }
+    if (targets.size() == 1) source.sendSuccess(Component::translatable("commands.kill.success.single", {targets[0].displayName()}), true);
+    else source.sendSuccess(Component::translatable("commands.kill.success.multiple", {num(static_cast<int32_t>(targets.size()))}), true);
+    return static_cast<int>(targets.size());
 }
 
 NodeBuilder effectCommand() {
@@ -200,7 +323,7 @@ int fillBlocks(const CommandSourceStack& source, BlockPos a, BlockPos b, const B
     int64_t area = int64_t{r.maxX - r.minX + 1} * (r.maxY - r.minY + 1) * (r.maxZ - r.minZ + 1);
     ServerLevel& level = *source.level;
     int limit = level.gameRules().getInt(GameRules::MaxBlockModifications);
-    if (area > limit) throw error("commands.fill.toobig", {num(limit), num(area)});
+    if (area > limit) throw error("commands.fill.toobig", {num(limit), numL(area)});
     static const BlockInput kHollowCore{blocks::defaultState(*blocks::byName("minecraft:air")), {}, std::nullopt};
     std::vector<std::pair<BlockPos, BlockStateId>> updated;
     int count = 0;
@@ -549,7 +672,7 @@ NodeBuilder addClockNodes(NodeBuilder node, ClockGetter clockGetter) {
             auto& clock = clockOf(c.getSource(), name);
             clock.totalTicks = std::max<int64_t>(clock.totalTicks + c.get<int32_t>("time"), 0);
             broadcast(c.getSource());
-            c.getSource().sendSuccess(Component::translatable("commands.time.set.absolute", {lit(name), num(clock.totalTicks)}), true);
+            c.getSource().sendSuccess(Component::translatable("commands.time.set.absolute", {lit(name), numL(clock.totalTicks)}), true);
             return wrapTime(clock.totalTicks);
         })))
         .then(literal("pause").executes([=](const CommandContext& c) {
@@ -584,7 +707,7 @@ NodeBuilder addClockNodes(NodeBuilder node, ClockGetter clockGetter) {
                   .then(literal("time").executes([=](const CommandContext& c) {
                       std::string name = clockGetter(c);
                       int64_t total = clockOf(c.getSource(), name).totalTicks;
-                      c.getSource().sendSuccess(Component::translatable("commands.time.query.absolute", {lit(name), num(total)}), false);
+                      c.getSource().sendSuccess(Component::translatable("commands.time.query.absolute", {lit(name), numL(total)}), false);
                       return wrapTime(total);
                   }))
                   .then(argument("timeline", arg<ResourceArgument>("minecraft:timeline"))
@@ -595,7 +718,7 @@ NodeBuilder addClockNodes(NodeBuilder node, ClockGetter clockGetter) {
                                 if (!t["clock"].isString() || t["clock"].string() != name) throw error("commands.time.wrong_timeline_for_clock", {lit(timeline), lit(name)});
                                 int64_t total = clockOf(c.getSource(), name).totalTicks;
                                 int64_t current = t["period_ticks"].isNumber() ? total % static_cast<int>(t["period_ticks"].number()) : total;
-                                c.getSource().sendSuccess(Component::translatable("commands.time.query.timeline", {lit(timeline), num(current)}), false);
+                                c.getSource().sendSuccess(Component::translatable("commands.time.query.timeline", {lit(timeline), numL(current)}), false);
                                 return wrapTime(current);
                             })
                             .then(literal("repetition").executes([=](const CommandContext& c) {
@@ -605,7 +728,7 @@ NodeBuilder addClockNodes(NodeBuilder node, ClockGetter clockGetter) {
                                 if (!t["clock"].isString() || t["clock"].string() != name) throw error("commands.time.wrong_timeline_for_clock", {lit(timeline), lit(name)});
                                 int64_t total = clockOf(c.getSource(), name).totalTicks;
                                 int64_t repetitions = t["period_ticks"].isNumber() ? static_cast<int>(total / static_cast<int>(t["period_ticks"].number())) : 0;
-                                c.getSource().sendSuccess(Component::translatable("commands.time.query.timeline.repetitions", {lit(timeline), num(repetitions)}), false);
+                                c.getSource().sendSuccess(Component::translatable("commands.time.query.timeline.repetitions", {lit(timeline), numL(repetitions)}), false);
                                 return wrapTime(repetitions);
                             }))));
 }
@@ -619,7 +742,7 @@ NodeBuilder timeCommand() {
     return addClockNodes(literal("time").require(perm(kLevelGamemasters)), defaultClock)
         .then(literal("query").then(literal("gametime").executes([](const CommandContext& c) {
             int64_t gameTime = c.getSource().server->clockManager().gameTime();
-            c.getSource().sendSuccess(Component::translatable("commands.time.query.gametime", {num(gameTime)}), false);
+            c.getSource().sendSuccess(Component::translatable("commands.time.query.gametime", {numL(gameTime)}), false);
             return wrapTime(gameTime);
         })))
         .then(literal("of").then(addClockNodes(argument("clock", arg<ResourceArgument>("minecraft:world_clock")),
@@ -694,7 +817,7 @@ int listPlayers(const CommandSourceStack& source, bool uuids) {
         names.append(uuids ? Component::translatable("commands.list.nameAndId", {lit(p.profile().name), lit(p.profile().id.toString())}) : p.displayName());
     }
     if (players.size() == 1) names = names.extra[0];
-    source.sendSuccess(Component::translatable("commands.list.players", {num(static_cast<int64_t>(players.size())), num(source.server->properties().maxPlayers), names}), false);
+    source.sendSuccess(Component::translatable("commands.list.players", {num(static_cast<int32_t>(players.size())), num(source.server->properties().maxPlayers), names}), false);
     return static_cast<int>(players.size());
 }
 
@@ -703,6 +826,7 @@ int listPlayers(const CommandSourceStack& source, bool uuids) {
 Commands::Commands(MinecraftServer& server) : server_(server) {
     auto& d = dispatcher_;
     // (in vanilla's registration order)
+    d.registerCommand(damageCommand());
     d.registerCommand(effectCommand());
     d.registerCommand(literal("me").then(argument("action", arg<MessageArgument>()).executes([](const CommandContext& c) {
         sendEmote(c);
@@ -751,6 +875,72 @@ Commands::Commands(MinecraftServer& server) : server_(server) {
                                         }
                                         return static_cast<int>(players.size());
                                     }))));
+    d.registerCommand(literal("give").require(perm(kLevelGamemasters))
+                          .then(argument("targets", EntityArgument::players())
+                                    .then(argument("item", arg<ItemArgument>())
+                                              .executes([](const CommandContext& c) {
+                                                  return giveItem(c.getSource(), c.get<ItemInput>("item"), EntityArgument::getPlayers(c, "targets"), 1);
+                                              })
+                                              .then(argument("count", arg<IntegerArgument>(1)).executes([](const CommandContext& c) {
+                                                  return giveItem(c.getSource(), c.get<ItemInput>("item"), EntityArgument::getPlayers(c, "targets"),
+                                                                  c.get<int>("count"));
+                                              })))));
+    // SummonCommand
+    auto summon = [](const CommandContext& c, const Coordinates* at, const nbt::Compound* tag) {
+        const CommandSourceStack& source = c.getSource();
+        std::string type = c.get<std::string>("entity");
+        const gen::EntityTypeInfo& info = gen::kEntityTypes[*registries::id("minecraft:entity_type", type)];
+        if (!info.summon) throw error("entity.not_summonable", {Component::literal(type)}); // (getSummonableEntityType)
+        double x = source.x, y = source.y, z = source.z;
+        if (at) at->getPosition(source, x, y, z);
+        BlockPos blockPos{static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::floor(z))};
+        if (!inSpawnableBoundsCheck(blockPos)) throw error("commands.summon.invalidPosition");
+        ServerLevel& level = *source.level;
+        if (level.difficulty == 0 && !info.peaceful) throw error("commands.summon.failed.peaceful");
+        nbt::Compound entityTag = tag ? *tag : nbt::Compound{};
+        entityTag.put("id", type);
+        nbt::List pos{nbt::TagType::Double, {}};
+        for (double v : {x, y, z}) pos.items.push_back(nbt::Tag(v));
+        entityTag.put("Pos", std::move(pos)); // (snapTo the position)
+        std::unique_ptr<Entity> entity = level.createEntity(entityTag);
+        if (!entity) throw error("commands.summon.failed"); // (and the types that aren't simulated here yet)
+        entity->x = x, entity->y = y, entity->z = z;
+        Entity& summoned = *entity;
+        if (!level.tryAddFreshEntity(entity)) throw error("commands.summon.failed.uuid");
+        source.sendSuccess(Component::translatable("commands.summon.success", {summoned.displayName()}), true);
+        return 1;
+    };
+    d.registerCommand(literal("summon").require(perm(kLevelGamemasters))
+                          .then(argument("entity", arg<ResourceArgument>("minecraft:entity_type"))
+                                    .executes([=](const CommandContext& c) { return summon(c, nullptr, nullptr); })
+                                    .then(argument("pos", arg<Vec3Argument>())
+                                              .executes([=](const CommandContext& c) { return summon(c, &c.get<Coordinates>("pos"), nullptr); })
+                                              .then(argument("nbt", arg<CompoundTagArgument>()).executes([=](const CommandContext& c) {
+                                                  return summon(c, &c.get<Coordinates>("pos"), &c.get<nbt::Compound>("nbt"));
+                                              })))));
+    d.registerCommand(literal("clear").require(perm(kLevelGamemasters))
+                          .executes([](const CommandContext& c) {
+                              ServerPlayer& self = c.getSource().getPlayerOrException();
+                              return clearInventory(c.getSource(), {&self}, {}, -1);
+                          })
+                          .then(argument("targets", EntityArgument::players())
+                                    .executes([](const CommandContext& c) {
+                                        return clearInventory(c.getSource(), EntityArgument::getPlayers(c, "targets"), {}, -1);
+                                    })
+                                    .then(argument("item", arg<ItemPredicateArgument>())
+                                              .executes([](const CommandContext& c) {
+                                                  return clearInventory(c.getSource(), EntityArgument::getPlayers(c, "targets"), c.get<ItemTest>("item"), -1);
+                                              })
+                                              .then(argument("maxCount", arg<IntegerArgument>(0)).executes([](const CommandContext& c) {
+                                                  return clearInventory(c.getSource(), EntityArgument::getPlayers(c, "targets"), c.get<ItemTest>("item"),
+                                                                        c.get<int32_t>("maxCount"));
+                                              })))));
+    d.registerCommand(literal("kill")
+                          .require(perm(kLevelGamemasters))
+                          .executes([](const CommandContext& c) { return killEntities(c.getSource(), {c.getSource().getEntityOrException()}); })
+                          .then(argument("targets", EntityArgument::entities()).executes([](const CommandContext& c) {
+                              return killEntities(c.getSource(), EntityArgument::getEntities(c, "targets"));
+                          })));
     d.registerCommand(literal("list")
                           .executes([](const CommandContext& c) { return listPlayers(c.getSource(), false); })
                           .then(literal("uuids").executes([](const CommandContext& c) { return listPlayers(c.getSource(), true); })));

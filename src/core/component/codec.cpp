@@ -168,28 +168,28 @@ std::vector<nbt::Tag> listItems(const nbt::Tag& tag) {
     if (auto* b = std::get_if<std::vector<int8_t>>(&tag.value)) for (int8_t x : *b) out.emplace_back(x);
     else if (auto* i = std::get_if<std::vector<int32_t>>(&tag.value)) for (int32_t x : *i) out.emplace_back(x);
     else if (auto* l = std::get_if<std::vector<int64_t>>(&tag.value)) for (int64_t x : *l) out.emplace_back(x);
-    else throw CodecError("expected a list");
+    else throw CodecError("Not a list"); // (NbtOps' messages)
     return out;
 }
 
 namespace {
 
 int64_t num(const nbt::Tag& t) {
-    if (!t.isNumeric()) throw CodecError("expected a number");
+    if (!t.isNumeric()) throw CodecError("Not a number");
     return t.asLong();
 }
 double numD(const nbt::Tag& t) {
-    if (!t.isNumeric()) throw CodecError("expected a number");
+    if (!t.isNumeric()) throw CodecError("Not a number");
     return t.asDouble();
 }
 const std::string& str(const nbt::Tag& t) {
     const std::string* s = t.asString();
-    if (!s) throw CodecError("expected a string");
+    if (!s) throw CodecError("Not a string");
     return *s;
 }
 const nbt::Compound& comp(const nbt::Tag& t) {
     const nbt::Compound* c = t.asCompound();
-    if (!c) throw CodecError("expected a compound");
+    if (!c) throw CodecError("Not a map: " + nbt::toSnbt(t));
     return *c;
 }
 size_t readCount(ByteReader& in, size_t max) {

@@ -76,7 +76,7 @@ std::optional<float> parseJavaFloat(std::string_view s);
 std::optional<int32_t> parseJavaInt(std::string_view s);
 std::optional<int64_t> parseJavaLong(std::string_view s);
 // Integer/Float/Double.toString, as translatable arguments show numbers.
-Component number(int64_t v);
+Component number(int32_t v); // (a Java Integer argument)
 Component number(float v);
 Component number(double v);
 

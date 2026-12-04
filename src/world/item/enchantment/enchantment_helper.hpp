@@ -12,6 +12,9 @@
 namespace mc {
 
 class ServerLevel;
+class Entity;
+class LivingEntity;
+class DamageSource;
 
 // Port of the parts of EnchantmentHelper the server uses, driven by the enchantment definitions
 // from the jar (data/enchantments.json): LevelBasedValue, value effects and attribute effects.
@@ -34,6 +37,27 @@ bool hasEffectInSlot(const ItemStack& stack, std::string_view component, Equipme
 // in `slot`. The callback gets (attribute, modifier id, amount, operation 0-2).
 void forEachModifier(const ItemStack& stack, EquipmentSlot slot,
                      const std::function<void(std::string_view attribute, std::string id, double amount, int operation)>& fn);
+
+// EnchantmentHelper.getDamageProtection: what the victim's equipment's damage_protection effects
+// add up to against `source` (Protection and its variants, Feather Falling).
+float getDamageProtection(ServerLevel& level, LivingEntity& victim, const DamageSource& source);
+// EnchantmentHelper.isImmuneToDamage: a damage_immunity effect applies (Frost Walker on magma).
+bool isImmuneToDamage(ServerLevel& level, LivingEntity& victim, const DamageSource& source);
+
+// EnchantmentHelper.modifyDamage / modifyKnockback: a weapon's minecraft:damage and
+// minecraft:knockback effects against `victim` (Sharpness, Smite, Knockback, ...).
+float modifyDamage(ServerLevel& level, const ItemStack& stack, Entity& victim, const DamageSource& source, float damage);
+float modifyKnockback(ServerLevel& level, const ItemStack& stack, Entity& victim, const DamageSource& source, float knockback);
+// EnchantmentHelper.doPostPiercingAttackEffects: after a spear's jab (Lunge)
+void doPostPiercingAttackEffects(ServerLevel& level, LivingEntity& user);
+// EnchantmentHelper.modifyFallBasedDamage (Density) / modifyArmorEffectiveness (Breach)
+float modifyFallBasedDamage(ServerLevel& level, const ItemStack& stack, Entity& victim, const DamageSource& source, float damage);
+float modifyArmorEffectiveness(ServerLevel& level, const ItemStack& stack, Entity& victim, const DamageSource& source, float armorFraction);
+// EnchantmentHelper.doPostAttackEffects(WithItemSource): the post_attack effects of the victim's
+// equipment (Thorns) and of the attacker's weapon (Fire Aspect); `weapon` defaults to the
+// attacker's weapon item.
+void doPostAttackEffects(ServerLevel& level, Entity& victim, const DamageSource& source);
+void doPostAttackEffectsWithItemSource(ServerLevel& level, Entity& victim, const DamageSource& source, ItemStack* weapon);
 
 // ItemEnchantments as (enchantment id, level), in the component's order.
 using Enchantments = std::vector<std::pair<std::string, int>>;

@@ -1,4 +1,5 @@
 #include "server/level/server_level.hpp"
+#include "server/level/server_player.hpp"
 #include "world/level/redstone/redstone.hpp"
 #include "world/level/block/piston.hpp"
 #include "world/level/block/entity/hopper.hpp"
@@ -12,6 +13,8 @@
 
 #include "core/registries.hpp"
 #include "generated/behaviour.hpp"
+#include "generated/packet_ids.hpp"
+#include "network/connection.hpp"
 #include "generated/registries.hpp"
 #include "util/log.hpp"
 #include "util/json.hpp"
@@ -52,15 +55,48 @@ void FlatLevelSource::fill(LevelChunk& chunk, const DimensionInfo& dim) const {
     chunk.recalculateHeightmaps();
 }
 
+namespace {
+// ClientboundSoundPacket, sent by ServerLevel.playSeededSound through PlayerList.broadcast.
+void sendSound(ServerLevel& level, int excludeEntity, int32_t sound, const std::string& directSound, std::optional<float> fixedRange, int source,
+               double x, double y, double z, float volume, float pitch, int64_t seed) {
+    Packet p(packets::play_cb::SOUND);
+    p.writeVarInt(sound + 1); // Holder: registry id + 1, or 0 + the inline SoundEvent
+    if (sound < 0) {
+        p.writeUtf(directSound);
+        p.writeBool(fixedRange.has_value());
+        if (fixedRange) p.writeFloat(*fixedRange);
+    }
+    p.writeVarInt(source);
+    p.writeInt(static_cast<int32_t>(x * 8.0));
+    p.writeInt(static_cast<int32_t>(y * 8.0));
+    p.writeInt(static_cast<int32_t>(z * 8.0));
+    p.writeFloat(volume);
+    p.writeFloat(pitch);
+    p.writeLong(seed);
+    double range = fixedRange ? *fixedRange : volume > 1.0f ? 16.0 * volume : 16.0; // SoundEvent.getRange
+    level.broadcast(excludeEntity, x, y, z, range, p);
+}
+} // namespace
+
 void ServerLevel::playSound(int excludeEntity, double x, double y, double z, int32_t sound, int source, float volume, float pitch) {
     if (sound < 0) return;
     int64_t seed = static_cast<int64_t>((static_cast<uint64_t>(random_()) << 32) | random_());
-    sounds_.push_back({sound, {}, source, x, y, z, volume, pitch, seed, excludeEntity});
+    sendSound(*this, excludeEntity, sound, {}, std::nullopt, source, x, y, z, volume, pitch, seed);
 }
 
-void ServerLevel::playDirectSound(double x, double y, double z, std::string sound, int source, float volume, float pitch) {
+void ServerLevel::playDirectSound(int excludeEntity, double x, double y, double z, const std::string& sound, std::optional<float> range, int source,
+                                  float volume, float pitch) {
     int64_t seed = static_cast<int64_t>((static_cast<uint64_t>(random_()) << 32) | random_());
-    sounds_.push_back({-1, std::move(sound), source, x, y, z, volume, pitch, seed, -1});
+    sendSound(*this, excludeEntity, -1, sound, range, source, x, y, z, volume, pitch, seed);
+}
+
+void ServerLevel::levelEvent(int type, BlockPos pos, int data, int excludeEntity) {
+    Packet p(packets::play_cb::LEVEL_EVENT);
+    p.writeInt(type);
+    p.writeBlockPos(pos.x, pos.y, pos.z);
+    p.writeInt(data);
+    p.writeBool(false);
+    broadcast(excludeEntity, pos.x, pos.y, pos.z, 64.0, p);
 }
 
 void ServerLevel::blockEvent(BlockPos pos, uint32_t block, int b0, int b1) {
@@ -80,7 +116,14 @@ void ServerLevel::runBlockEvents() {
         }
         BlockStateId state = getBlockState(ev.pos);
         if (blocks::blockOf(state) != ev.block) continue; // ServerLevel.doBlockEvent
-        if (block_behaviour::triggerEvent(*this, ev.pos, state, ev.b0, ev.b1)) sentBlockEvents_.push_back(ev);
+        if (block_behaviour::triggerEvent(*this, ev.pos, state, ev.b0, ev.b1)) { // PlayerList.broadcast: within 64 blocks
+            Packet p(packets::play_cb::BLOCK_EVENT);
+            p.writeBlockPos(ev.pos.x, ev.pos.y, ev.pos.z);
+            p.writeByte(static_cast<uint8_t>(ev.b0));
+            p.writeByte(static_cast<uint8_t>(ev.b1));
+            p.writeVarInt(static_cast<int32_t>(ev.block));
+            broadcast(-1, ev.pos.x, ev.pos.y, ev.pos.z, 64.0, p);
+        }
     }
     for (const auto& ev : reschedule) blockEvent(ev.pos, ev.block, ev.b0, ev.b1);
 }
@@ -641,12 +684,7 @@ void ServerLevel::loadEntities(LevelChunk& chunk) {
             const nbt::Compound* c = e.asCompound();
             if (!c) continue;
             if (tag->getInt("DataVersion") == kDataVersion) {
-                std::string type = c->getString("id");
-                std::unique_ptr<Entity> entity;
-                if (type == "minecraft:item") entity = ItemEntity::load(nextEntityId(), *c);
-                else if (type == "minecraft:experience_orb") entity = ExperienceOrb::load(nextEntityId(), *c);
-                else if (type == "minecraft:falling_block") entity = FallingBlockEntity::load(nextEntityId(), *c);
-                if (entity) {
+                if (std::unique_ptr<Entity> entity = createEntity(*c)) {
                     entities_.push_back(std::move(entity));
                     if (onEntityAdded) onEntityAdded(*entities_.back()); // (EntityCallbacks.onTrackingStart)
                     continue;
@@ -687,10 +725,90 @@ void ServerLevel::unloadEntities(LevelChunk& chunk) {
     std::erase_if(entities_, [](const auto& e) { return e->removed; });
 }
 
+std::unique_ptr<Entity> ServerLevel::createEntity(const nbt::Compound& tag) {
+    std::string type = tag.getString("id");
+    if (type == "minecraft:item") return ItemEntity::load(nextEntityId(), tag);
+    if (type == "minecraft:experience_orb") return ExperienceOrb::load(nextEntityId(), tag);
+    if (type == "minecraft:falling_block") return FallingBlockEntity::load(nextEntityId(), tag);
+    return nullptr; // TODO (4-7): the other entity types
+}
+
+bool ServerLevel::tryAddFreshEntity(std::unique_ptr<Entity>& entity) {
+    for (const auto& e : entities_)
+        if (!e->removed && e->uuid() == entity->uuid()) return false;
+    for (ServerPlayer* p : players())
+        if (p->uuid() == entity->uuid()) return false;
+    addEntity(std::move(entity));
+    return true;
+}
+
 void ServerLevel::addEntity(std::unique_ptr<Entity> entity) {
     if (LevelChunk* c = getChunkIfLoaded(entity->chunkPos())) c->entitiesDirty = true;
     entities_.push_back(std::move(entity));
     if (onEntityAdded) onEntityAdded(*entities_.back());
+}
+
+namespace {
+// PlayerSpawnFinder.noCollisionNoLiquid: a standing player at the bottom centre of `pos` touches no
+// block and no fluid.
+bool noCollisionNoLiquid(ServerLevel& level, BlockPos pos) {
+    AABB box{pos.x + 0.5 - 0.3, static_cast<double>(pos.y), pos.z + 0.5 - 0.3, pos.x + 0.5 + 0.3, pos.y + 1.8, pos.z + 0.5 + 0.3};
+    for (const auto& b : level.collisionBoxes(box))
+        if (b.intersects(box)) return false;
+    for (int bx = static_cast<int>(std::floor(box.minX)); bx <= static_cast<int>(std::floor(box.maxX)); bx++)
+        for (int by = static_cast<int>(std::floor(box.minY)); by <= static_cast<int>(std::floor(box.maxY)); by++)
+            for (int bz = static_cast<int>(std::floor(box.minZ)); bz <= static_cast<int>(std::floor(box.maxZ)); bz++)
+                if (blocks::hasFluid(level.getBlockState(bx, by, bz))) return false;
+    return true;
+}
+} // namespace
+
+BlockPos ServerLevel::findPlayerSpawn(BlockPos suggestion) {
+    // (adventure worlds use fixupSpawnHeight alone; no world border to clamp the radius to)
+    int radius = std::max(0, gameRules().getInt(GameRules::RespawnRadius));
+    int64_t side = radius * 2LL + 1LL;
+    int candidates = static_cast<int>(std::min<int64_t>(1024, side * side));
+    int coprime = candidates <= 16 ? candidates - 1 : 17;
+    int offset = std::uniform_int_distribution<int>(0, candidates - 1)(random_);
+    for (int i = 0; i < candidates; i++) {
+        int value = static_cast<int>((offset + static_cast<int64_t>(coprime) * i) % candidates);
+        int x = suggestion.x + value % (radius * 2 + 1) - radius, z = suggestion.z + value / (radius * 2 + 1) - radius;
+        // getLevelRespawnPos: the top of the motion-blocking heightmap, not under water
+        LevelChunk& chunk = getChunk({x >> 4, z >> 4});
+        int topY = chunk.height(HeightmapType::MotionBlocking, x & 15, z & 15) - 1;
+        if (topY < minY()) continue;
+        int surface = chunk.height(HeightmapType::WorldSurface, x & 15, z & 15) - 1;
+        if (surface <= topY && surface > chunk.height(HeightmapType::OceanFloor, x & 15, z & 15) - 1) continue;
+        for (int y = topY + 1; y >= minY(); y--) {
+            BlockStateId state = getBlockState(x, y, z);
+            if (blocks::hasFluid(state)) break;
+            if (blocks::isFaceSturdy(state, Direction::Up)) { // Block.isFaceFull(collision shape, UP)
+                BlockPos at{x, y + 1, z};
+                if (noCollisionNoLiquid(*this, at)) return at;
+                break;
+            }
+        }
+    }
+    // fixupSpawnHeight
+    BlockPos p = suggestion;
+    while (!noCollisionNoLiquid(*this, p) && p.y < maxY()) p = p.above();
+    p = p.below();
+    while (noCollisionNoLiquid(*this, p) && p.y > minY()) p = p.below();
+    return p.above();
+}
+
+Entity* ServerLevel::getEntity(int id) {
+    for (ServerPlayer* p : players())
+        if (p->id() == id) return p;
+    for (auto& e : entities_)
+        if (e->id() == id) return e.get();
+    return nullptr;
+}
+
+ServerPlayer* ServerLevel::getPlayerByUUID(const UUID& uuid) {
+    for (ServerPlayer* p : players())
+        if (p->profile().id == uuid) return p;
+    return nullptr;
 }
 
 void ServerLevel::tickEntities() {
@@ -706,6 +824,11 @@ void ServerLevel::tickEntities() {
         if (!(e.chunkPos() == before)) {
             if (LevelChunk* now = getChunkIfLoaded(e.chunkPos())) now->entitiesDirty = true;
         }
+    }
+    for (ServerPlayer* p : players()) { // (players tick with the level's entities: ServerPlayer.tick)
+        if (p->removed) continue;
+        p->tickCount++;
+        p->tick(*this);
     }
     for (auto& e : entities_) {
         if (!e->removed) continue;
@@ -772,11 +895,28 @@ std::optional<ServerLevel::BlockHit> ServerLevel::clip(double fx, double fy, dou
         if (!chunk) return std::nullopt;
         BlockPos pos{bx, by, bz};
         BlockStateId s = chunk->getBlockState(bx & 15, by, bz & 15);
-        auto shape = blockMode == ClipBlock::Outline ? gen::kOutlineShapes[gen::kStateOutline[s]] : gen::kShapes[gen::kStateShape[s]];
+        static const gen::Box kFullBlock{0, 0, 0, 1, 1, 1};
+        std::span<const gen::Box> shape;
+        if (blockMode == ClipBlock::Outline) {
+            shape = gen::kOutlineShapes[gen::kStateOutline[s]];
+        } else if (blockMode == ClipBlock::Collider) {
+            shape = gen::kShapes[gen::kStateShape[s]];
+        } else { // FALLDAMAGE_RESETTING: those blocks as full blocks, for players portals too
+            uint32_t b = blocks::blockOf(s);
+            bool full = blocks::hasTag(b, "minecraft:fall_damage_resetting");
+            if (!full && blockMode == ClipBlock::FallDamageResettingPlayer)
+                full = b == gen::block::END_GATEWAY || b == gen::block::END_PORTAL ||
+                       (b == gen::block::NETHER_PORTAL && gameRules().getInt(GameRules::PlayersNetherPortalDefaultDelay) == 0);
+            if (full) shape = std::span<const gen::Box>(&kFullBlock, 1);
+        }
         auto blockHit = clipShape(shape, pos, fx, fy, fz, tx, ty, tz); // TODO: interaction shapes (clipWithInteractionOverride)
         std::optional<BlockHit> fluidHit;
         fluids::FluidState fluid = fluids::stateOf(s);
-        if (fluidMode == ClipFluid::Any ? !fluid.isEmpty() : fluidMode == ClipFluid::SourceOnly && fluid.isSource()) {
+        bool fluidCounts = fluidMode == ClipFluid::Any          ? !fluid.isEmpty()
+                           : fluidMode == ClipFluid::SourceOnly ? fluid.isSource()
+                           : fluidMode == ClipFluid::Water      ? !fluid.isEmpty() && !fluids::isLava(fluid.type)
+                                                                : false;
+        if (fluidCounts) {
             // FlowingFluid.getShape: as high as the fluid (cached per fluid state, so by its own height)
             gen::Box box{0, 0, 0, 1, fluids::ownHeight(fluid), 1};
             fluidHit = clipShape(std::span<const gen::Box>(&box, 1), pos, fx, fy, fz, tx, ty, tz);
@@ -835,6 +975,38 @@ std::vector<AABB> ServerLevel::collisionBoxes(const AABB& box) {
     return out;
 }
 
+std::optional<BlockPos> ServerLevel::findSupportingBlock(Vec3 from, const AABB& box) {
+    std::optional<BlockPos> main;
+    double mainDistance = std::numeric_limits<double>::max();
+    // Vec3i.compareTo: y, then z, then x
+    auto less = [](BlockPos a, BlockPos b) { return a.y != b.y ? a.y < b.y : a.z != b.z ? a.z < b.z : a.x < b.x; };
+    // BlockCollisions: the blocks whose collision shape overlaps the box, in its iteration order
+    // (x fastest, then y, then z: Cursor3D).
+    int x0 = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1, x1 = static_cast<int>(std::floor(box.maxX + 1.0e-7)) + 1;
+    int y0 = static_cast<int>(std::floor(box.minY - 1.0e-7)) - 1, y1 = static_cast<int>(std::floor(box.maxY + 1.0e-7)) + 1;
+    int z0 = static_cast<int>(std::floor(box.minZ - 1.0e-7)) - 1, z1 = static_cast<int>(std::floor(box.maxZ + 1.0e-7)) + 1;
+    for (int bz = z0; bz <= z1; bz++)
+        for (int by = std::max(y0, minY()); by <= std::min(y1, maxY()); by++)
+            for (int bx = x0; bx <= x1; bx++) {
+                LevelChunk* chunk = getChunkIfLoaded({bx >> 4, bz >> 4});
+                if (!chunk) continue;
+                BlockStateId s = chunk->getBlockState(bx & 15, by, bz & 15);
+                if (!(blocks::flags(s) & blocks::kHasCollision)) continue;
+                bool hit = false;
+                for (const auto& b : gen::kShapes[gen::kStateShape[s]])
+                    if (AABB{bx + b.minX, by + b.minY, bz + b.minZ, bx + b.maxX, by + b.maxY, bz + b.maxZ}.intersects(box)) hit = true;
+                if (!hit) continue;
+                BlockPos pos{bx, by, bz};
+                double dx = bx + 0.5 - from.x, dy = by + 0.5 - from.y, dz = bz + 0.5 - from.z; // distToCenterSqr
+                double distance = dx * dx + dy * dy + dz * dz;
+                if (distance < mainDistance || (distance == mainDistance && (!main || less(*main, pos)))) {
+                    main = pos;
+                    mainDistance = distance;
+                }
+            }
+    return main;
+}
+
 void ServerLevel::saveChunk(LevelChunk& chunk, int64_t gameTime) {
     saveEntities(chunk);
     if (!chunk.dirty || !storage_) return;
@@ -868,8 +1040,34 @@ BlockStateId ServerLevel::getBlockState(int x, int y, int z) {
 bool ServerLevel::setBlock(BlockPos pos, BlockStateId state, int flags) { return setBlockAt(pos, state, flags, 0); }
 
 void ServerLevel::sendParticles(std::string_view type, double x, double y, double z, int count, float xDist, float yDist, float zDist,
-                                float speed) {
-    if (auto id = registries::id("minecraft:particle_type", type)) particles_.push_back({*id, x, y, z, xDist, yDist, zDist, speed, count});
+                                float speed, std::vector<uint8_t> options) {
+    sendParticles(type, x, y, z, count, xDist, yDist, zDist, speed, speed, speed, 0, std::move(options));
+}
+
+bool ServerLevel::mayInteract(const Entity* /*entity*/, BlockPos /*pos*/) {
+    return true; // TODO: spawn protection, the world border
+}
+
+void ServerLevel::sendParticles(std::string_view type, double x, double y, double z, int count, float xDist, float yDist, float zDist,
+                                float xSpeed, float ySpeed, float zSpeed, int randomization, std::vector<uint8_t> options) {
+    auto id = registries::id("minecraft:particle_type", type);
+    if (!id) return;
+    Packet p(packets::play_cb::LEVEL_PARTICLES);
+    p.writeVarInt(*id); // ParticleTypes.STREAM_CODEC: the type, then its options
+    p.writeBytes(options);
+    p.writeBool(false); // overrideLimiter
+    p.writeBool(false); // alwaysShow
+    p.writeDouble(x);
+    p.writeDouble(y);
+    p.writeDouble(z);
+    for (float f : {xDist, yDist, zDist, xSpeed, ySpeed, zSpeed}) p.writeFloat(f);
+    p.writeVarInt(count);
+    p.writeVarInt(randomization);
+    // (this level's players within 32 blocks)
+    for (ServerPlayer* pl : players()) {
+        double dx = x - pl->x, dy = y - pl->y, dz = z - pl->z;
+        if (dx * dx + dy * dy + dz * dz < 32.0 * 32.0) pl->connection().send(p);
+    }
 }
 
 void ServerLevel::markChanged(BlockPos pos) {

@@ -37,7 +37,7 @@ bool ServerGamePacketListener::tryHandleChat(const std::string& message, bool is
         conn_.disconnect(Component::translatable("multiplayer.disconnect.illegal_characters"));
         return false;
     }
-    if (!isCommand && player_.clientInfo.chatVisibility == 2) { // ChatVisiblity.HIDDEN
+    if (!isCommand && player_->clientInfo.chatVisibility == 2) { // ChatVisiblity.HIDDEN
         Packet p(cb::SYSTEM_CHAT);
         nbt::writeNetwork(p, Component::translatable("chat.disabled.options").withColor("red").toNbt());
         p.writeBool(false);
@@ -51,7 +51,7 @@ std::optional<chat::LastSeenMessages> ServerGamePacketListener::unpackAndApplyLa
     std::string error;
     auto result = lastSeenMessages_.applyUpdate(update, error);
     if (!result) {
-        log::error("Failed to validate message acknowledgements from {}: {}", player_.profile().name, error);
+        log::error("Failed to validate message acknowledgements from {}: {}", player_->profile().name, error);
         conn_.disconnect(Component::translatable("multiplayer.disconnect.chat_validation_failed"));
     }
     return result;
@@ -59,7 +59,7 @@ std::optional<chat::LastSeenMessages> ServerGamePacketListener::unpackAndApplyLa
 
 void ServerGamePacketListener::handleMessageDecodeFailure(const std::string& translationKey) {
     Component reason = Component::translatable(translationKey);
-    log::warn("Failed to update secure chat state for {}: '{}'", player_.profile().name, reason.getString());
+    log::warn("Failed to update secure chat state for {}: '{}'", player_->profile().name, reason.getString());
     Component red = reason;
     sendSystemMessage(red.withColor("red"));
 }
@@ -80,7 +80,7 @@ void ServerGamePacketListener::handleChat(ByteReader& in) {
         return;
     }
     // (ChatDecorator.PLAIN: the decorated content is the text itself, so no unsigned content)
-    server_.playerList().broadcastChatMessage(*signedMessage, &player_, {"minecraft:chat", player_.displayName(), std::nullopt});
+    server_.playerList().broadcastChatMessage(*signedMessage, player_, {"minecraft:chat", player_->displayName(), std::nullopt});
 }
 
 void ServerGamePacketListener::handleSignedCommand(ByteReader& in) {
@@ -104,7 +104,7 @@ void ServerGamePacketListener::handleSignedCommand(ByteReader& in) {
     if (!lastSeen || !tryHandleChat(command, true)) return;
 
     // SignableCommand.of(parseCommand(command)): the arguments of type minecraft:message.
-    auto source = commands::CommandSourceStack::forPlayer(server_, player_);
+    auto source = commands::CommandSourceStack::forPlayer(server_, *player_);
     auto signable = commands::Commands::signableArguments(server_.commands().parse(command, source));
 
     std::map<std::string, chat::PlayerChatMessage> signedArguments; // collectSignedArguments
@@ -137,8 +137,8 @@ void ServerGamePacketListener::handleSignedCommand(ByteReader& in) {
 }
 
 void ServerGamePacketListener::handleCommand(const std::string& command, const std::map<std::string, chat::PlayerChatMessage>* signedArguments) {
-    log::info("{} issued server command: /{}", player_.profile().name, command);
-    auto source = commands::CommandSourceStack::forPlayer(server_, player_);
+    log::info("{} issued server command: /{}", player_->profile().name, command);
+    auto source = commands::CommandSourceStack::forPlayer(server_, *player_);
     auto& commands = server_.commands();
     if (signedArguments) { // performSignedChatCommand: withSigningContext(SignedArguments)
         source.signedArguments = std::make_shared<const std::map<std::string, chat::PlayerChatMessage>>(*signedArguments);
@@ -148,7 +148,7 @@ void ServerGamePacketListener::handleCommand(const std::string& command, const s
     // performUnsignedChatCommand: with secure chat enforced, commands with message arguments must be signed.
     auto parsed = commands.parse(command, source);
     if (server_.enforceSecureProfile() && !commands::Commands::signableArguments(parsed).empty()) {
-        log::error("Received unsigned command packet from {}, but the command requires signable arguments: {}", player_.profile().name, command);
+        log::error("Received unsigned command packet from {}, but the command requires signable arguments: {}", player_->profile().name, command);
         sendSystemMessage(Component::translatable("chat.disabled.invalid_command_signature").withColor("red"));
         return;
     }
@@ -162,7 +162,7 @@ void ServerGamePacketListener::handleCommandSuggestion(ByteReader& in) {
     commands::brigadier::StringReader reader(command);
     if (reader.canRead() && reader.peek() == '/') reader.skip();
     auto& dispatcher = server_.commands().dispatcher();
-    auto parse = dispatcher.parse(reader, std::make_shared<const commands::CommandSourceStack>(commands::CommandSourceStack::forPlayer(server_, player_)));
+    auto parse = dispatcher.parse(reader, std::make_shared<const commands::CommandSourceStack>(commands::CommandSourceStack::forPlayer(server_, *player_)));
     commands::brigadier::Suggestions suggestions = dispatcher.getCompletionSuggestions(parse);
     if (suggestions.list.size() > 1000) suggestions.list.resize(1000);
     // (offsets are UTF-16 units on the wire; ours are bytes of the UTF-8 text)
@@ -191,7 +191,7 @@ void ServerGamePacketListener::handleCommandSuggestion(ByteReader& in) {
 void ServerGamePacketListener::sendChatMessage(const chat::PlayerChatMessage& message, const chat::ChatTypeBound& chatType) {
     // ServerPlayer.sendChatMessage(OutgoingChatMessage.create(message), ...): disguised from the
     // server, else player chat; only if the player's chat is visible (ChatVisiblity.FULL).
-    if (player_.clientInfo.chatVisibility != 0) return;
+    if (player_->clientInfo.chatVisibility != 0) return;
     if (message.isSystem()) sendDisguisedChatMessage(message.decoratedContent(), chatType);
     else sendPlayerChatMessage(message, chatType);
 }
@@ -201,7 +201,7 @@ void ServerGamePacketListener::handleChatSessionUpdate(ByteReader& in) {
     chat::RemoteChatSession session;
     session.sessionId = in.readUUID();
     session.profilePublicKey = chat::ProfilePublicKeyData::read(in);
-    const auto& oldSession = player_.chatSession;
+    const auto& oldSession = player_->chatSession;
     if (oldSession && oldSession->profilePublicKey == session.profilePublicKey) return;
     if (oldSession && session.profilePublicKey.expiresAtMillis < oldSession->profilePublicKey.expiresAtMillis) {
         conn_.disconnect(Component::translatable("multiplayer.disconnect.expired_public_key"));
@@ -209,11 +209,11 @@ void ServerGamePacketListener::handleChatSessionUpdate(ByteReader& in) {
     }
     auto sessions = server_.sessionService();
     if (!sessions->canValidateProfileKeys()) {
-        log::warn("Ignoring chat session from {} due to missing Services public key", player_.profile().name);
+        log::warn("Ignoring chat session from {} due to missing Services public key", player_->profile().name);
         return;
     }
     // RemoteChatSession.Data.validate -> ProfilePublicKey.createValidated
-    if (!sessions->validateProfileKeySignature(session.profilePublicKey.signedPayload(player_.profile().id), session.profilePublicKey.signature)) {
+    if (!sessions->validateProfileKeySignature(session.profilePublicKey.signedPayload(player_->profile().id), session.profilePublicKey.signature)) {
         log::error("Failed to validate profile key: invalid signature");
         conn_.disconnect(Component::translatable("multiplayer.disconnect.invalid_public_key_signature"));
         return;
@@ -222,15 +222,15 @@ void ServerGamePacketListener::handleChatSessionUpdate(ByteReader& in) {
 }
 
 void ServerGamePacketListener::resetPlayerChatState(chat::RemoteChatSession session) {
-    signedMessageDecoder_ = chat::SignedMessageDecoder(player_.profile().id, session);
-    player_.chatSession = std::move(session);
-    server_.playerList().broadcastChatSession(player_); // (INITIALIZE_CHAT to everyone)
+    signedMessageDecoder_ = chat::SignedMessageDecoder(player_->profile().id, session);
+    player_->chatSession = std::move(session);
+    server_.playerList().broadcastChatSession(*player_); // (INITIALIZE_CHAT to everyone)
 }
 
 void ServerGamePacketListener::handleChatAck(ByteReader& in) {
     std::string error;
     if (!lastSeenMessages_.applyOffset(in.readVarInt(), error)) {
-        log::error("Failed to validate message acknowledgement offset from {}: {}", player_.profile().name, error);
+        log::error("Failed to validate message acknowledgement offset from {}: {}", player_->profile().name, error);
         conn_.disconnect(Component::translatable("multiplayer.disconnect.chat_validation_failed"));
     }
 }

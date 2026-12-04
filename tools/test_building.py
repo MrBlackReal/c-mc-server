@@ -256,6 +256,9 @@ class Client:
             x, y, z = r.f64(), r.f64(), r.f64()
             r.f64(), r.f64(), r.f64()
             yr, xr = r.f32(), r.f32()
+            flags = r.i32() if r.remaining() >= 4 else 0
+            if self.pos is not None:  # Relative X 1, Y 2, Z 4: offsets from where the client is
+                x, y, z = (v + p if flags & bit else v for v, p, bit in zip((x, y, z), self.pos, (1, 2, 4)))
             self.send("accept_teleportation", enc_varint(tid) + struct.pack(">dddff", x, y, z, yr, xr))
             if self.pos is None:
                 self.send("player_loaded")

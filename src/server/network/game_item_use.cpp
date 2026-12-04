@@ -2,12 +2,16 @@
 // scrape, shovels make paths, hoes till), honeycomb, flint and steel and fire charges.
 #include <random>
 
+#include "world/item/spear.hpp"
+#include "world/item/combat_components.hpp"
+#include "world/item/consumable.hpp"
 #include "core/registries.hpp"
 #include "generated/behaviour.hpp"
 #include "server/network/listeners.hpp"
 #include "util/json.hpp"
 #include "util/log.hpp"
 #include "world/entity/item_entity.hpp"
+#include "world/item/enchantment/enchantment_helper.hpp"
 #include "world/item/item_logic.hpp"
 #include "world/level/block/block_behaviour.hpp"
 #include "world/level/block/block_state.hpp"
@@ -79,7 +83,7 @@ UseResult ServerGamePacketListener::useItemStackOn(ItemStack& stack, int hand, B
     if (!transformer.empty()) return transformBlock(transformer, stack, hand, pos, face);
 
     std::string_view itemClass = stack.info().itemClass;
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     BlockStateId state = level.getBlockState(pos);
 
     if (itemClass == "HoneycombItem") { // HoneycombItem.useOn
@@ -88,12 +92,12 @@ UseResult ServerGamePacketListener::useItemStackOn(ItemStack& stack, int hand, B
         BlockStateId waxed = block_behaviour::withPropertiesOf(it->second, state);
         stack.shrink(1);
         level.setBlock(pos, waxed, ServerLevel::kUpdateAll | 8);
-        level.levelEvent(3003, pos, 0, player_.id());
+        level.levelEvent(3003, pos, 0, player_->id());
         static const int32_t kWaxOn = soundId("minecraft:item.honeycomb.wax_on");
-        level.playBlockSound(player_.id(), pos, kWaxOn, 1.0f, 1.0f);
+        level.playBlockSound(player_->id(), pos, kWaxOn, 1.0f, 1.0f);
         if (bs::isInstance(bs::blockOf(state), "ChestBlock") && bs::getValue(state, "type").value_or("single") != "single") {
-            level.levelEvent(3003, connectedChest(pos, state), 0, player_.id());
-            level.playBlockSound(player_.id(), pos, kWaxOn, 1.0f, 1.0f);
+            level.levelEvent(3003, connectedChest(pos, state), 0, player_->id());
+            level.playBlockSound(player_->id(), pos, kWaxOn, 1.0f, 1.0f);
         }
         return UseResult::Success;
     }
@@ -104,7 +108,7 @@ UseResult ServerGamePacketListener::useItemStackOn(ItemStack& stack, int hand, B
         auto sound = [&](BlockPos at) {
             static const int32_t kFlint = soundId("minecraft:item.flintandsteel.use"), kCharge = soundId("minecraft:item.firecharge.use");
             if (charge) level.playBlockSound(-1, at, kCharge, 1.0f, (u(level.random()) - u(level.random())) * 0.2f + 1.0f);
-            else level.playBlockSound(player_.id(), at, kFlint, 1.0f, u(level.random()) * 0.4f + 0.8f);
+            else level.playBlockSound(player_->id(), at, kFlint, 1.0f, u(level.random()) * 0.4f + 0.8f);
         };
         auto used = [&] {
             if (charge) stack.shrink(1);
@@ -144,13 +148,13 @@ UseResult ServerGamePacketListener::useItemStackOn(ItemStack& stack, int hand, B
 // BlockTransformer.transformBlock
 UseResult ServerGamePacketListener::transformBlock(const std::string& id, ItemStack& stack, int hand, BlockPos pos, Direction face) {
     // playerHasBlockingItemUseIntent: a shield in the other hand takes over (unless sneaking).
-    const ItemStack& offhand = player_.inventory.equipment(EquipmentSlot::OffHand);
+    const ItemStack& offhand = player_->inventory.equipment(EquipmentSlot::OffHand);
     static const int32_t kShield = registries::id("minecraft:item", "minecraft:shield").value_or(-1);
     if (hand == 0 && !offhand.isEmpty() && (offhand.item == kShield || items::componentValue(offhand, "minecraft:blocks_attacks")) &&
-        !player_.sneaking)
+        !player_->isShiftKeyDown())
         return UseResult::Pass;
 
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     for (const auto& t : transformers()[id].array()) {
         bool disallowed = false;
         for (const auto& f : t["disallowed_faces"].array()) disallowed = disallowed || direction::byName(f.string()) == face;
@@ -160,7 +164,7 @@ UseResult ServerGamePacketListener::transformBlock(const std::string& id, ItemSt
         BlockStateId updated = t["update_from_neighbors"].boolean(true) ? block_behaviour::updateFromNeighbourShapes(*newState, level, pos) : *newState;
         BlockStateId old = level.getBlockState(pos);
         if (t.has("loot")) {
-            loot::BlockContext ctx{level, level.random(), old, pos, &stack, &player_, nullptr};
+            loot::BlockContext ctx{level, level.random(), old, pos, &stack, player_, nullptr};
             bool fromFace = t["drop_strategy"].string() == "clicked_face";
             for (ItemStack& drop : loot::getRandomItems(t["loot"].string(), ctx)) {
                 if (!fromFace) {
@@ -185,16 +189,16 @@ UseResult ServerGamePacketListener::transformBlock(const std::string& id, ItemSt
             }
         }
         if (stack.maxStackSize() > 1) { // ItemStack.consume
-            if (t["consume_on_use"].boolean(true) && !player_.hasInfiniteMaterials()) stack.shrink(1);
+            if (t["consume_on_use"].boolean(true) && !player_->hasInfiniteMaterials()) stack.shrink(1);
         } else {
             hurtAndBreak(stack, static_cast<int>(t["item_damage_per_use"].number(0)), hand);
         }
         level.setBlock(pos, updated, ServerLevel::kUpdateAll | 8);
-        level.playBlockSound(player_.id(), pos, soundId(t["sound"].string()), 1.0f, 1.0f);
+        level.playBlockSound(player_->id(), pos, soundId(t["sound"].string()), 1.0f, 1.0f);
         if (int ev = particleEvent(t["particle"].string())) {
-            level.levelEvent(ev, pos, 0, player_.id());
+            level.levelEvent(ev, pos, 0, player_->id());
             if (t["transform_type"].string() == "copper_chest" && isDoubleCopperChest(old))
-                level.levelEvent(ev, connectedChest(pos, old), 0, player_.id());
+                level.levelEvent(ev, connectedChest(pos, old), 0, player_->id());
         }
         return UseResult::Success;
     }
@@ -215,47 +219,130 @@ void ServerGamePacketListener::handleUseItem(ByteReader& in) {
     ItemStack& stack = itemInHand(hand);
     if (stack.isEmpty()) return;
     yRot = mth::wrapDegrees(yRot), xRot = mth::wrapDegrees(xRot);
-    if (xRot != player_.xRot || yRot != player_.yRot) player_.yRot = yRot, player_.xRot = std::clamp(xRot, -90.0f, 90.0f); // absSnapRotationTo
+    if (xRot != player_->xRot || yRot != player_->yRot) player_->yRot = yRot, player_->xRot = std::clamp(xRot, -90.0f, 90.0f); // absSnapRotationTo
     // ServerPlayerGameMode.useItem
-    if (player_.gameMode == GameType::Spectator) return;
+    if (player_->gameMode == GameType::Spectator) return;
+    if (player_->cooldowns.isOnCooldown(stack)) return; // PASS
+    items::SwingAnimation animation = items::interactAnimation(stack);
     std::string_view itemClass = stack.info().itemClass;
-    if (itemClass != "BucketItem" && itemClass != "MobBucketItem") return; // TODO: food, bows, potions, spawn eggs, ...
+    if (itemClass != "BucketItem" && itemClass != "MobBucketItem") { // Item.use
+        // TODO: bows, crossbows, tridents, spawn eggs, throwables, equippable swaps, spears, ...
+        auto equippable = items::effectiveComponent(stack, "minecraft:equippable");
+        const nbt::Compound* eq = equippable ? equippable->asCompound() : nullptr;
+        if (auto consumable = Consumable::of(stack)) {
+            useConsumable(stack, hand, *consumable);
+        } else if (eq && eq->getBool("swappable", true)) {
+            if (swapWithEquipmentSlot(stack, hand, *eq)) swing(hand, false, animation); // SUCCESS (predicted)
+        } else if (items::hasComponent(stack, "minecraft:blocks_attacks")) {
+            player_->startUsingItem(player_->level(), hand); // CONSUME (no swing; using: nothing to resend)
+        } else if (items::hasComponent(stack, "minecraft:kinetic_weapon")) { // a spear's charge
+            player_->startUsingItem(player_->level(), hand);
+            spear::kineticUseSound(player_->level(), stack, *player_);
+        }
+        return;
+    }
+    ItemStack before = stack;
     ItemStack transformed;
     UseResult result = useBucket(stack, hand, transformed);
     if (result != UseResult::Success && result != UseResult::SuccessServer) return;
+    transformed = items::afterUse(*player_, std::move(transformed), before); // (ItemStack.use: used at once)
     // (InteractionResult.heldItemTransformedTo; the menu is resent only if the held stack changed)
     if (!ItemStack::matches(transformed, stack)) {
         stack = transformed;
-        player_.inventoryMenu->sendAllDataToRemote();
+        player_->inventoryMenu->sendAllDataToRemote();
     }
-    swing(hand, result == UseResult::SuccessServer); // (SUCCESS: the user's client swung already)
+    swing(hand, result == UseResult::SuccessServer, animation); // (SUCCESS: the user's client swung already)
+}
+
+bool ServerGamePacketListener::swapWithEquipmentSlot(ItemStack& inHand, int hand, const nbt::Compound& equippable) {
+    // Equippable.swapWithEquipmentSlot, then ServerPlayerGameMode.useItem with its result
+    auto slot = equipmentSlotByName(equippable.getString("slot")); // (canUseSlot: no body or saddle slots)
+    if (!slot) return false;
+    if (const nbt::Tag* allowed = equippable.get("allowed_entities")) { // canBeEquippedBy
+        bool ok = false;
+        auto one = [&](std::string_view id) {
+            ok = ok || (id.starts_with('#') ? registries::hasTag("minecraft:entity_type", "minecraft:player", id.substr(1)) : id == "minecraft:player");
+        };
+        if (const std::string* s = allowed->asString()) one(*s);
+        else if (const nbt::List* l = allowed->asList())
+            for (const nbt::Tag& t : l->items)
+                if (const std::string* s = t.asString()) one(*s);
+        if (!ok) return false;
+    }
+    ServerLevel& level = player_->level();
+    bool creative = player_->gameMode == GameType::Creative;
+    ItemStack& inSlot = player_->itemBySlot(*slot);
+    // FAIL: a cursed piece stays on (unless creative), the same item isn't swapped (nothing changed)
+    if ((enchantments::hasEffect(inSlot, "minecraft:prevent_armor_change") && !creative) || ItemStack::isSameItemSameComponents(inHand, inSlot))
+        return false;
+    ItemStack toHand;
+    bool handChanged = true;
+    if (inHand.count <= 1) {
+        // (vanilla: the stack in hand itself when the slot was empty, cleared unless creative)
+        bool slotWasEmpty = inSlot.isEmpty();
+        toHand = slotWasEmpty ? (creative ? inHand : ItemStack{}) : std::exchange(inSlot, {});
+        ItemStack toEquip = creative ? inHand : std::exchange(inHand, {});
+        handChanged = !(slotWasEmpty && creative); // (creative, nothing worn: the stack in hand stays)
+        player_->setItemSlot(level, *slot, std::move(toEquip));
+    } else {
+        ItemStack toInventory = std::exchange(inSlot, {});
+        ItemStack toEquip = inHand;
+        toEquip.count = 1;
+        if (!creative) inHand.shrink(1); // consumeAndReturn
+        player_->setItemSlot(level, *slot, std::move(toEquip));
+        if (!player_->inventory.add(toInventory)) player_->drop(std::move(toInventory), false);
+        toHand = inHand;
+        handChanged = !creative;
+    }
+    if (handChanged) { // (the use left the stack in hand as it was: nothing to resend)
+        player_->setItemSlot(level, hand == 1 ? EquipmentSlot::OffHand : EquipmentSlot::MainHand, std::move(toHand)); // setItemInHand
+        if (!player_->isUsingItem()) player_->inventoryMenu->sendAllDataToRemote();
+    }
+    return true;
+}
+
+void ServerGamePacketListener::useConsumable(ItemStack& stack, int hand, const Consumable& consumable) {
+    // ItemStack.use -> Item.use -> Consumable.startConsuming, and ServerPlayerGameMode.useItem's
+    // handling of the result (CONSUME: no swing)
+    ServerLevel& level = player_->level();
+    if (!consumable.canConsume(*player_, stack)) return; // FAIL (nothing changed: nothing to resend)
+    if (consumable.consumeTicks() > 0) {
+        player_->startUsingItem(level, hand); // finished by LivingEntity.updatingUsingItem
+        return;
+    }
+    // Consumed at once: the stack it turns into, then applyAfterUseComponentSideEffects
+    ItemStack before = stack;
+    consumable.onConsume(level, *player_, stack);
+    ItemStack result = items::afterUse(*player_, stack, before);
+    itemInHand(hand) = result.isEmpty() ? ItemStack{} : std::move(result);
+    if (!player_->isUsingItem()) player_->inventoryMenu->sendAllDataToRemote();
 }
 
 UseResult ServerGamePacketListener::useBucket(ItemStack& stack, int hand, ItemStack& transformedTo) {
     // BucketItem.use
     (void)hand;
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     std::string_view id = items::name(stack.item);
     uint8_t content = id == "minecraft:bucket" ? fluids::kEmpty : id == "minecraft:lava_bucket" ? fluids::kLava : fluids::kWater;
     // Item.getPlayerPOVHitResult: from the eyes along the view vector, as far as the player reaches.
     constexpr float kDeg = 3.14159265358979323846f / 180.0f;
-    float f = player_.xRot * kDeg, g = -player_.yRot * kDeg;
+    float f = player_->xRot * kDeg, g = -player_->yRot * kDeg;
     float h = mth::cos(g), i = mth::sin(g), j = mth::cos(f), k = mth::sin(f);
-    double range = player_.blockInteractionRange();
-    double ex = player_.x, ey = player_.eyeY(), ez = player_.z;
+    double range = player_->blockInteractionRange();
+    double ex = player_->x, ey = player_->eyeY(), ez = player_->z;
     auto hit = level.clip(ex, ey, ez, ex + i * j * range, ey - k * range, ez + h * j * range, ServerLevel::ClipBlock::Outline,
                           content == fluids::kEmpty ? ServerLevel::ClipFluid::SourceOnly : ServerLevel::ClipFluid::None);
     if (!hit) return UseResult::Pass;
     BlockPos pos = hit->pos;
     BlockPos placePos = pos.relative(hit->direction);
     // Level.mayInteract (no spawn protection yet) / Player.mayUseItemAt. TODO: adventure mode's can_place_on
-    if (!canModifyWorld(player_.gameMode)) return UseResult::Pass;
+    if (!canModifyWorld(player_->gameMode)) return UseResult::Pass;
     auto filledResult = [&](ItemStack filled) { // ItemUtils.createFilledResult
-        if (player_.hasInfiniteMaterials()) {
+        if (player_->hasInfiniteMaterials()) {
             bool has = false;
             for (int s = 0; s <= Inventory::kOffhandSlot; s++)
-                if (!player_.inventory.slot(s).isEmpty() && ItemStack::isSameItemSameComponents(player_.inventory.slot(s), filled)) has = true;
-            if (!has) player_.inventory.add(filled);
+                if (!player_->inventory.slot(s).isEmpty() && ItemStack::isSameItemSameComponents(player_->inventory.slot(s), filled)) has = true;
+            if (!has) player_->inventory.add(filled);
             return stack;
         }
         ItemStack rest = stack;
@@ -271,7 +358,7 @@ UseResult ServerGamePacketListener::useBucket(ItemStack& stack, int hand, ItemSt
         auto taken = fluids::pickupBlock(level, pos, state, &sound);
         if (!taken) return UseResult::Pass;
         if (!sound.empty()) // Player.playSound: at the player, for everyone else
-            level.playSound(player_.id(), player_.x, player_.y, player_.z, registries::id("minecraft:sound_event", sound).value_or(-1),
+            level.playSound(player_->id(), player_->x, player_->y, player_->z, registries::id("minecraft:sound_event", sound).value_or(-1),
                             ServerLevel::kSoundSourcePlayers, 1.0f, 1.0f);
         transformedTo = filledResult(ItemStack(*items::byName(*taken), 1));
         return UseResult::Success;
@@ -281,26 +368,26 @@ UseResult ServerGamePacketListener::useBucket(ItemStack& stack, int hand, ItemSt
     if (!emptyBucketContents(content, target, hit)) return UseResult::Pass; // (FAIL)
     // TODO: MobBucketItem.checkExtraContent (the fish comes out, once there are mobs)
     // BucketItem.getEmptySuccessItem, through ItemUtils.createFilledResult
-    transformedTo = filledResult(player_.hasInfiniteMaterials() ? stack : ItemStack(*items::byName("minecraft:bucket"), 1));
+    transformedTo = filledResult(player_->hasInfiniteMaterials() ? stack : ItemStack(*items::byName("minecraft:bucket"), 1));
     return UseResult::Success;
 }
 
 bool ServerGamePacketListener::emptyBucketContents(uint8_t content, BlockPos pos, const std::optional<ServerLevel::BlockHit>& hit) {
     // BucketItem.emptyContents
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     BlockStateId state = level.getBlockState(pos);
     bool canBeReplaced = fluids::info::canBeReplacedBy(state, content);
     bool placeLiquid = canBeReplaced || (fluids::info::isLiquidBlockContainer(state) && fluids::info::canPlaceLiquid(state, content));
     // (sneaking: into the block next to it unless already there)
-    bool canPlaceFluidInsideBlock = bs::isAir(state) || (placeLiquid && (!player_.sneaking || !hit));
+    bool canPlaceFluidInsideBlock = bs::isAir(state) || (placeLiquid && (!player_->isShiftKeyDown() || !hit));
     auto playEmptySound = [&] {
-        level.playBlockSound(player_.id(), pos, soundId(fluids::isLava(content) ? "minecraft:item.bucket.empty_lava" : "minecraft:item.bucket.empty"), 1.0f, 1.0f);
+        level.playBlockSound(player_->id(), pos, soundId(fluids::isLava(content) ? "minecraft:item.bucket.empty_lava" : "minecraft:item.bucket.empty"), 1.0f, 1.0f);
     };
     if (!canPlaceFluidInsideBlock) return hit && emptyBucketContents(content, hit->pos.relative(hit->direction), std::nullopt);
     if (level.waterEvaporates() && fluids::isWater(content)) {
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
         auto& r = level.random();
-        level.playSound(player_.id(), pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, soundId("minecraft:block.fire.extinguish"), ServerLevel::kSoundSourceBlocks, 0.5f,
+        level.playSound(player_->id(), pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, soundId("minecraft:block.fire.extinguish"), ServerLevel::kSoundSourceBlocks, 0.5f,
                         2.6f + (u(r) - u(r)) * 0.8f);
         level.sendParticles("minecraft:large_smoke", pos.x, pos.y, pos.z, 8, 1.0f, 1.0f, 1.0f, 0.0f); // TODO: RandomizationType.ALTERNATIVE
         return true;

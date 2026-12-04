@@ -130,14 +130,27 @@ bool MinecraftServer::loadLevel() {
     }
     overworld_->setGameTime(clocks_.gameTime());
     overworld_->setGameRules(&gameRules_);
-    overworld_->players = [this] {
+    overworld_->players = [this] { // (a player dead for a second has left the level, not the server)
         std::vector<ServerPlayer*> out;
-        for (const auto& p : playerList_.players()) out.push_back(p.get());
+        for (const auto& p : playerList_.players())
+            if (!p->removed) out.push_back(p.get());
         return out;
     };
+    overworld_->broadcast = [this](int excludeEntity, double x, double y, double z, double range, const Packet& packet) {
+        for (const auto& p : playerList_.players()) { // PlayerList.broadcast
+            if (p->id() == excludeEntity) continue;
+            double dx = x - p->x, dy = y - p->y, dz = z - p->z;
+            if (dx * dx + dy * dy + dz * dz < range * range) p->connection().send(packet);
+        }
+    };
+    overworld_->broadcastSystemMessage = [this](const Component& message) { playerList_.broadcastSystemMessage(message); };
     overworld_->onLightWork = [this] { playerList_.broadcastLightChanges(); };
     overworld_->onEntityAdded = [this](Entity& e) { playerList_.entityTracker().addEntity(e); };
     overworld_->onEntityRemoved = [this](Entity& e) { playerList_.entityTracker().removeEntity(e); };
+    overworld_->sendToTrackingPlayers = [this](const Entity& e, const Packet& p) { playerList_.entityTracker().sendToTrackingPlayers(e, p); };
+    overworld_->sendToTrackingPlayersAndSelf = [this](const Entity& e, const Packet& p) {
+        playerList_.entityTracker().sendToTrackingPlayersAndSelf(e, p);
+    };
     overworld_->skyDarken = [this] { // Level.updateSkyBrightness (no weather yet)
         auto* clock = clocks_.byName("minecraft:overworld");
         return clock ? static_cast<int>(15.0f - 15.0f * ServerClockManager::skyLightMultiplier(clock->totalTicks)) : 0;
@@ -420,6 +433,10 @@ void MinecraftServer::tick() {
     overworld_->tickBlocks();
     overworld_->tickFluids();
     overworld_->tickChunks();
+    // ServerChunkCache.tickChunks -> broadcastChangedChunks: the block (and light) changes since the
+    // last broadcast, made by this tick's block and fluid ticks and chunk ticks, or last tick after
+    // this point (block events, entities, block entities, players' packets).
+    playerList_.broadcastBlockChanges();
     // ServerChunkCache.tick -> ChunkMap.tick: entity tracking runs before entities tick, so what's
     // sent is the state the last tick (and the packets handled since) left behind.
     playerList_.entityTracker().tick();
@@ -428,8 +445,6 @@ void MinecraftServer::tick() {
     overworld_->tickEntities();
     overworld_->tickBlockEntities();
     overworld_->runLightUpdates(); // (ThreadedLevelLightEngine.tryScheduleUpdate, at the end of the level tick)
-    // Vanilla ticks levels (which broadcast block changes) before connections (keep-alive, block
-    // change acks); keep that order so acks follow the updates they confirm.
     playerList_.tick();
     for (auto& c : connections_) c->tick();
     if (tickCount_ % 6000 == 0) saveEverything(false); // autosave, like MinecraftServer.autoSave

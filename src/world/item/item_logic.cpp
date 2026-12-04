@@ -1,4 +1,5 @@
 #include "world/item/item_logic.hpp"
+#include "world/item/item_nbt.hpp"
 
 #include <unordered_map>
 #include <vector>
@@ -178,6 +179,77 @@ void setComponentValue(ItemStack& stack, std::string_view type, const nbt::Tag& 
 void resetComponent(ItemStack& stack, std::string_view type) {
     if (auto id = componentId(type)) std::erase_if(stack.components, [&](const ItemStack::Component& c) { return c.type == *id; });
     stack.diskComponents.remove(type);
+}
+
+Component itemName(const ItemStack& stack) {
+    std::string_view cls = stack.info().itemClass;
+    // Item.descriptionId: the translation key of the default item_name
+    auto descriptionId = [&] {
+        auto name = defaultComponent(stack.item, "minecraft:item_name");
+        const nbt::Compound* c = name ? name->asCompound() : nullptr;
+        return c ? c->getString("translate") : std::string();
+    };
+    if (cls == "PotionItem" || cls == "SplashPotionItem" || cls == "LingeringPotionItem" || cls == "TippedArrowItem") {
+        if (auto contents = effectiveComponent(stack, "minecraft:potion_contents")) { // PotionContents.getName
+            // customName, else the potion's base name, else "empty"
+            std::string suffix = "empty", potion;
+            const nbt::Compound* c = contents->asCompound();
+            if (const std::string* s = contents->asString()) potion = *s;
+            else if (c) potion = c->getString("potion");
+            if (c && c->contains("custom_name")) suffix = c->getString("custom_name");
+            else if (auto id = registries::id("minecraft:potion", potion); id && static_cast<size_t>(*id) < gen::kPotionNames.size())
+                suffix = std::string(gen::kPotionNames[*id]);
+            return Component::translatable(descriptionId() + ".effect." + suffix);
+        }
+    } else if (cls == "PlayerHeadItem") {
+        if (auto profile = effectiveComponent(stack, "minecraft:profile")) { // a name, or {name, id, properties}
+            std::optional<std::string> name;
+            if (const std::string* s = profile->asString()) name = *s;
+            else if (const nbt::Compound* c = profile->asCompound(); c && c->contains("name")) name = c->getString("name");
+            if (name) return Component::translatable(descriptionId() + ".named", {Component::literal(*name)});
+        }
+    } else if (cls == "ShieldItem") {
+        if (auto color = effectiveComponent(stack, "minecraft:base_color"); color && color->asString())
+            return Component::translatable(descriptionId() + "." + *color->asString());
+    } else if (cls == "CompassItem") {
+        if (hasComponent(stack, "minecraft:lodestone_tracker")) return Component::translatable("item.minecraft.lodestone_compass");
+    }
+    if (auto name = effectiveComponent(stack, "minecraft:item_name")) return Component::fromNbt(*name);
+    return Component::empty();
+}
+
+Component hoverName(const ItemStack& stack) {
+    if (auto custom = effectiveComponent(stack, "minecraft:custom_name")) return Component::fromNbt(*custom);
+    if (auto book = effectiveComponent(stack, "minecraft:written_book_content"))
+        if (const nbt::Compound* b = book->asCompound())
+            if (const nbt::Tag* title = b->get("title")) { // Filterable<String>: a string or {raw, filtered}
+                std::string raw = title->asString() ? *title->asString() : title->asCompound() ? title->asCompound()->getString("raw") : "";
+                if (raw.find_first_not_of(" \t\n\r") != std::string::npos) return Component::literal(raw); // !StringUtil.isBlank
+            }
+    return itemName(stack);
+}
+
+Component displayName(const ItemStack& stack) {
+    Component name = Component::empty().append(hoverName(stack));
+    if (hasComponent(stack, "minecraft:custom_name")) name.withItalic();
+    Component result = Component::translatable("chat.square_brackets", {std::move(name)}); // ComponentUtils.wrapInSquareBrackets
+    if (stack.isEmpty()) return result;
+    // getRarity: enchanted items are one step rarer
+    std::string rarity = "common";
+    if (auto r = effectiveComponent(stack, "minecraft:rarity"); r && r->asString()) rarity = *r->asString();
+    auto enchantments = effectiveComponent(stack, "minecraft:enchantments");
+    bool enchanted = enchantments && enchantments->asCompound() && !enchantments->asCompound()->empty();
+    if (enchanted) rarity = rarity == "common" || rarity == "uncommon" ? "rare" : rarity == "rare" ? "epic" : rarity;
+    result.withColor(rarity == "uncommon" ? "yellow" : rarity == "rare" ? "aqua" : rarity == "epic" ? "light_purple" : "white");
+    // HoverEvent.ShowItem(ItemStackTemplate.fromNonEmptyStack): {action, id, count (if not 1), components}
+    nbt::Compound saved = item_nbt::write(stack);
+    nbt::Compound hover;
+    hover.put("action", std::string("show_item"));
+    hover.put("id", saved.getString("id"));
+    if (stack.count != 1) hover.put("count", stack.count);
+    if (const nbt::Compound* c = saved.getCompound("components")) hover.put("components", *c);
+    result.hoverEvent = std::move(hover);
+    return result;
 }
 
 int enchantmentLevel(const ItemStack& stack, std::string_view enchantment) {

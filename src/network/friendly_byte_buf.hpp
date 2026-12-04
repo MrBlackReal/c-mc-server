@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -101,6 +102,8 @@ public:
     double readDouble() { return std::bit_cast<double>(readBE<uint64_t>()); }
     int32_t readVarInt();
     int64_t readVarLong();
+    // LpVec3.read (Vec3.LP_STREAM_CODEC) as x, y, z.
+    std::array<double, 3> readLpVec3();
     std::string readUtf(size_t maxChars = 32767);
     UUID readUUID() {
         UUID u;

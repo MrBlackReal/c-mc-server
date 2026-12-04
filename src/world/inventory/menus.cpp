@@ -55,7 +55,12 @@ private:
 // ArmorSlot: only armor for that slot, one at a time; Curse of Binding keeps it on.
 class ArmorSlot : public Slot {
 public:
-    ArmorSlot(Container& inventory, int slot, EquipmentSlot equipment) : Slot(inventory, slot), equipment_(equipment) {}
+    ArmorSlot(Container& inventory, ServerPlayer& owner, int slot, EquipmentSlot equipment)
+        : Slot(inventory, slot), owner_(owner), equipment_(equipment) {}
+    void setByPlayer(ItemStack stack, const ItemStack& previous) override {
+        owner_.onEquipItem(owner_.level(), equipment_, previous, stack);
+        Slot::setByPlayer(std::move(stack), previous);
+    }
     int maxStackSize() override { return 1; }
     bool mayPlace(const ItemStack& stack) override { return stack.info().equipSlot == static_cast<int8_t>(equipment_); }
     bool mayPickup(ServerPlayer& player) override {
@@ -64,7 +69,21 @@ public:
     }
 
 private:
+    ServerPlayer& owner_;
     EquipmentSlot equipment_;
+};
+
+// InventoryMenu's offhand slot: putting something there counts as equipping it.
+class OffhandSlot : public Slot {
+public:
+    OffhandSlot(Container& inventory, ServerPlayer& owner, int slot) : Slot(inventory, slot), owner_(owner) {}
+    void setByPlayer(ItemStack stack, const ItemStack& previous) override {
+        owner_.onEquipItem(owner_.level(), EquipmentSlot::OffHand, previous, stack);
+        Slot::setByPlayer(std::move(stack), previous);
+    }
+
+private:
+    ServerPlayer& owner_;
 };
 
 // ShulkerBoxSlot: no shulker boxes inside shulker boxes.
@@ -120,9 +139,9 @@ InventoryMenu::InventoryMenu(ServerPlayer& owner, Inventory& inventory)
     addResultSlot(owner);
     addCraftingGridSlots();
     constexpr EquipmentSlot kArmor[4] = {EquipmentSlot::Head, EquipmentSlot::Chest, EquipmentSlot::Legs, EquipmentSlot::Feet};
-    for (int i = 0; i < 4; i++) addSlot(std::make_unique<ArmorSlot>(inventoryContainer, 39 - i, kArmor[i]));
+    for (int i = 0; i < 4; i++) addSlot(std::make_unique<ArmorSlot>(inventoryContainer, owner, 39 - i, kArmor[i]));
     addStandardInventorySlots(inventoryContainer);
-    addSlot(std::make_unique<Slot>(inventoryContainer, Inventory::kOffhandSlot));
+    addSlot(std::make_unique<OffhandSlot>(inventoryContainer, owner, Inventory::kOffhandSlot));
 }
 
 void InventoryMenu::slotsChanged(Container&) { slotChangedCraftingGrid(owner_); }

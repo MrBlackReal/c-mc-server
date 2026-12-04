@@ -93,10 +93,10 @@ int32_t soundId(std::string_view name) { return registries::id("minecraft:sound_
 } // namespace
 
 nbt::Compound* ServerGamePacketListener::signAt(BlockPos pos) {
-    LevelChunk* chunk = player_.level().getChunkIfLoaded({pos.x >> 4, pos.z >> 4});
+    LevelChunk* chunk = player_->level().getChunkIfLoaded({pos.x >> 4, pos.z >> 4});
     if (!chunk) return nullptr;
     auto* be = chunk->blockEntityAt(pos.x, pos.y, pos.z);
-    if (!be || bs::blockOf(player_.level().getBlockState(pos)) != be->blockAtLoad) return nullptr;
+    if (!be || bs::blockOf(player_->level().getBlockState(pos)) != be->blockAtLoad) return nullptr;
     std::string id = be->tag.getString("id");
     return id == "minecraft:sign" || id == "minecraft:hanging_sign" ? &be->tag : nullptr;
 }
@@ -117,7 +117,7 @@ bool ServerGamePacketListener::isFacingFrontText(BlockPos pos, BlockStateId stat
     } else {
         signYRot = static_cast<float>(std::stoi(std::string(bs::getValue(state, "rotation").value_or("0")))) * 22.5f; // RotationSegment.convertToDegrees
     }
-    double xd = player_.x - (pos.x + cx), zd = player_.z - (pos.z + cz);
+    double xd = player_->x - (pos.x + cx), zd = player_->z - (pos.z + cz);
     float playerYRot = static_cast<float>(std::atan2(zd, xd) * 57.2957763671875) - 90.0f;
     float diff = std::fmod(playerYRot - signYRot, 360.0f); // Mth.degreesDifferenceAbs
     if (diff >= 180.0f) diff -= 360.0f;
@@ -127,7 +127,7 @@ bool ServerGamePacketListener::isFacingFrontText(BlockPos pos, BlockStateId stat
 
 // SignBlock.openTextEdit + ServerPlayer.openTextEdit
 void ServerGamePacketListener::openTextEdit(BlockPos pos, bool front) {
-    player_.level().setSignEditor(pos, player_.id());
+    player_->level().setSignEditor(pos, player_->id());
     sendBlockUpdate(pos);
     Packet p(cb::OPEN_SIGN_EDITOR);
     p.writeBlockPos(pos.x, pos.y, pos.z);
@@ -164,7 +164,7 @@ bool ServerGamePacketListener::executeSignClickCommands(BlockPos pos, bool front
     }
     // SignBlockEntity.createCommandSourceStack: no output, at the sign's centre, game master level,
     // named after the player.
-    commands::CommandSourceStack source = commands::CommandSourceStack::forPlayer(server_, player_);
+    commands::CommandSourceStack source = commands::CommandSourceStack::forPlayer(server_, *player_);
     source.x = pos.x + 0.5, source.y = pos.y + 0.5, source.z = pos.z + 0.5;
     source.rotX = source.rotY = 0;
     source.permissions = commands::PermissionSet::forLevel(commands::kLevelGamemasters);
@@ -183,7 +183,7 @@ UseResult ServerGamePacketListener::useSignWithoutItem(BlockPos pos, BlockStateI
     bool executed = executeSignClickCommands(pos, front);
     sign = signAt(pos); // (a command may have changed the world)
     if (!sign) return UseResult::SuccessServer;
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     if (sign->getBool("is_waxed")) {
         static const int32_t kSign = soundId("minecraft:block.sign.waxed_interact_fail");
         static const int32_t kHanging = soundId("minecraft:block.hanging_sign.waxed_interact_fail");
@@ -192,8 +192,8 @@ UseResult ServerGamePacketListener::useSignWithoutItem(BlockPos pos, BlockStateI
     }
     if (executed) return UseResult::SuccessServer;
     auto editor = level.signEditor(pos);
-    bool otherPlayerEditing = editor && *editor != player_.id();
-    if (!otherPlayerEditing && canModifyWorld(player_.gameMode) && hasEditableText(textSlot(*sign, front))) {
+    bool otherPlayerEditing = editor && *editor != player_->id();
+    if (!otherPlayerEditing && canModifyWorld(player_->gameMode) && hasEditableText(textSlot(*sign, front))) {
         openTextEdit(pos, front);
         return UseResult::SuccessServer;
     }
@@ -206,14 +206,14 @@ UseResult ServerGamePacketListener::useItemOnSign(ItemStack& stack, BlockPos pos
     if (!sign) return UseResult::Pass;
     std::string_view cls = stack.isEmpty() ? std::string_view{} : stack.info().itemClass;
     bool applicator = cls == "DyeItem" || cls == "GlowInkSacItem" || cls == "InkSacItem" || cls == "HoneycombItem";
-    auto editor = player_.level().signEditor(pos);
-    bool otherPlayerEditing = editor && *editor != player_.id();
-    if (!applicator || !canModifyWorld(player_.gameMode) || sign->getBool("is_waxed") || otherPlayerEditing) return UseResult::TryEmptyHand;
+    auto editor = player_->level().signEditor(pos);
+    bool otherPlayerEditing = editor && *editor != player_->id();
+    if (!applicator || !canModifyWorld(player_->gameMode) || sign->getBool("is_waxed") || otherPlayerEditing) return UseResult::TryEmptyHand;
 
     bool front = isFacingFrontText(pos, state);
     nbt::Compound& text = textSlot(*sign, front);
     if (cls != "HoneycombItem" && !hasMessage(text)) return UseResult::TryEmptyHand; // SignApplicator.canApplyToSign
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     bool changed = false;
     if (cls == "DyeItem") {
         auto patched = items::componentValue(stack, "minecraft:dye");
@@ -243,7 +243,7 @@ UseResult ServerGamePacketListener::useItemOnSign(ItemStack& stack, BlockPos pos
     level.getChunk({pos.x >> 4, pos.z >> 4}).dirty = true;
     level.sendBlockUpdated(pos);
     executeSignClickCommands(pos, front);
-    if (!player_.hasInfiniteMaterials()) { // ItemStack.consume
+    if (!player_->hasInfiniteMaterials()) { // ItemStack.consume
         stack.shrink(1);
         stack.clearIfEmpty();
     }
@@ -271,12 +271,12 @@ void ServerGamePacketListener::handleSignUpdate(ByteReader& in) {
         line = std::move(out);
     }
 
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     nbt::Compound* sign = signAt(pos);
     if (!sign) return;
     auto editor = level.signEditor(pos);
-    if (sign->getBool("is_waxed") || editor != player_.id()) {
-        log::warn("Player {} just tried to change non-editable sign", player_.profile().name);
+    if (sign->getBool("is_waxed") || editor != player_->id()) {
+        log::warn("Player {} just tried to change non-editable sign", player_->profile().name);
         return;
     }
     // updateMessages without text filtering: the filtered lines equal the raw ones.

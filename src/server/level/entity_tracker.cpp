@@ -26,6 +26,11 @@ void EntityTracker::TrackedEntity::sendToTrackingPlayers(const Packet& packet) {
     for (ServerPlayer* p : seenBy) p->connection().send(packet);
 }
 
+void EntityTracker::TrackedEntity::sendToTrackingPlayersAndSelf(const Packet& packet) {
+    sendToTrackingPlayers(packet);
+    if (auto* player = dynamic_cast<ServerPlayer*>(&entity)) player->connection().send(packet);
+}
+
 void EntityTracker::TrackedEntity::broadcastRemoved() {
     for (ServerPlayer* p : seenBy) serverEntity.removePairing(*p);
 }
@@ -38,10 +43,11 @@ void EntityTracker::TrackedEntity::removePlayer(ServerPlayer& player) {
 }
 
 void EntityTracker::TrackedEntity::updatePlayer(ServerPlayer& player) {
+    if (&player == &entity) return;
     int playerViewDistance = player.effectiveViewDistance(tracker.server_.properties().viewDistance); // ChunkMap.getPlayerViewDistance
     double visibleRange = std::min(effectiveRange(), playerViewDistance * 16);
     double dx = player.x - entity.x, dz = player.z - entity.z;
-    bool visibleToPlayer = dx * dx + dz * dz <= visibleRange * visibleRange && player.hasChunk(entity.chunkPos()); // (&& broadcastToPlayer)
+    bool visibleToPlayer = dx * dx + dz * dz <= visibleRange * visibleRange && entity.broadcastToPlayer(player) && player.hasChunk(entity.chunkPos());
     if (visibleToPlayer) {
         if (std::find(seenBy.begin(), seenBy.end(), &player) == seenBy.end()) {
             seenBy.push_back(&player);
@@ -72,44 +78,42 @@ void EntityTracker::addEntity(Entity& entity) {
     TrackedEntity& t = *tracked;
     entityMap_.emplace(entity.id(), std::move(tracked));
     t.updatePlayers(players());
+    if (auto* player = dynamic_cast<ServerPlayer*>(&entity))
+        for (auto& [id, other] : entityMap_)
+            if (&other->entity != player) other->updatePlayer(*player);
 }
 
 void EntityTracker::removeEntity(Entity& entity) {
+    if (auto* player = dynamic_cast<ServerPlayer*>(&entity))
+        for (auto& [id, t] : entityMap_) t->removePlayer(*player);
     auto it = entityMap_.find(entity.id());
     if (it == entityMap_.end()) return;
     it->second->broadcastRemoved();
     entityMap_.erase(it);
 }
 
-void EntityTracker::addPlayer(ServerPlayer& player) {
-    playerSections_[&player] = SectionPos::of(player.x, player.y, player.z);
-    for (auto& [id, t] : entityMap_) t->updatePlayer(player);
-}
-
-void EntityTracker::removePlayer(ServerPlayer& player) {
-    playerSections_.erase(&player);
-    for (auto& [id, t] : entityMap_) t->removePlayer(player);
-}
-
 void EntityTracker::move(ServerPlayer& player) {
-    for (auto& [id, t] : entityMap_) t->updatePlayer(player);
+    std::vector<ServerPlayer*> all;
+    for (auto& [id, t] : entityMap_) {
+        if (&t->entity == &player) {
+            if (all.empty()) all = players();
+            t->updatePlayers(all);
+        } else {
+            t->updatePlayer(player);
+        }
+    }
 }
 
 void EntityTracker::tick() {
     std::vector<ServerPlayer*> all = players();
     std::vector<ServerPlayer*> movedPlayers;
-    for (ServerPlayer* p : all) { // (players are TrackedEntities in vanilla: their section changes)
-        SectionPos now = SectionPos::of(p->x, p->y, p->z);
-        auto [it, inserted] = playerSections_.try_emplace(p, now);
-        if (!inserted && !(it->second == now)) movedPlayers.push_back(p);
-        it->second = now;
-    }
     ServerLevel& level = server_.overworld();
     for (auto& [id, t] : entityMap_) {
         SectionPos newPos = SectionPos::of(t->entity.x, t->entity.y, t->entity.z);
         bool sectionPosChanged = !(t->lastSectionPos == newPos);
         if (sectionPosChanged) {
             t->updatePlayers(all);
+            if (auto* player = dynamic_cast<ServerPlayer*>(&t->entity)) movedPlayers.push_back(player);
             t->lastSectionPos = newPos;
         }
         if (sectionPosChanged || t->entity.needsSync || level.inEntityTickingRange(t->entity.chunkPos())) t->serverEntity.sendChanges();
@@ -118,8 +122,12 @@ void EntityTracker::tick() {
         for (auto& [id, t] : entityMap_) t->updatePlayers(movedPlayers);
 }
 
-void EntityTracker::broadcast(const Entity& entity, const Packet& packet) {
+void EntityTracker::sendToTrackingPlayers(const Entity& entity, const Packet& packet) {
     if (auto it = entityMap_.find(entity.id()); it != entityMap_.end()) it->second->sendToTrackingPlayers(packet);
+}
+
+void EntityTracker::sendToTrackingPlayersAndSelf(const Entity& entity, const Packet& packet) {
+    if (auto it = entityMap_.find(entity.id()); it != entityMap_.end()) it->second->sendToTrackingPlayersAndSelf(packet);
 }
 
 bool EntityTracker::isSeenBy(const Entity& entity, const ServerPlayer& player) const {

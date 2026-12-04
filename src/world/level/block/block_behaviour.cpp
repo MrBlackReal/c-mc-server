@@ -1898,7 +1898,7 @@ bool triggerEvent(ServerLevel& level, BlockPos pos, BlockStateId s, int b0, int 
         auto* be = level.getChunk({above.x >> 4, above.z >> 4}).blockEntityAt(above.x, above.y, above.z);
         std::string sound = be ? be->tag.getString("note_block_sound") : "";
         if (sound.empty()) return false;
-        level.playDirectSound(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, std::move(sound), ServerLevel::kSoundSourceRecords, 3.0f, pitch);
+        level.playDirectSound(-1, pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, sound, std::nullopt, ServerLevel::kSoundSourceRecords, 3.0f, pitch);
         return true;
     }
     level.playSound(-1, pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, inst.sound, ServerLevel::kSoundSourceRecords, 3.0f, pitch);

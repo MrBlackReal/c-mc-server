@@ -63,6 +63,8 @@ inline bool isWaterSource(BlockStateId state) { return (flags(state) & (kWater |
 inline bool canBeReplaced(BlockStateId state) { return flags(state) & kReplaceable; }
 inline bool isSolid(BlockStateId state) { return flags(state) & kSolid; }
 inline bool isCollisionFullBlock(BlockStateId state) { return flags(state) & kFullCollision; }
+// BlockState.isSuffocating (gen::kStateFlags2).
+inline bool isSuffocating(BlockStateId state) { return state < gen::kStateFlags2.size() && (gen::kStateFlags2[state] & 1); }
 inline bool isFaceSturdy(BlockStateId state, Direction face) {
     return flags(state) & (1u << (kSturdyFaceShift + static_cast<int>(face)));
 }

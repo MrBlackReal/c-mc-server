@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <optional>
 #include <vector>
+#include "world/phys/vec3.hpp"
 
 namespace mc {
 
@@ -17,6 +19,32 @@ struct AABB {
     }
     bool intersects(const AABB& o) const {
         return minX < o.maxX && maxX > o.minX && minY < o.maxY && maxY > o.minY && minZ < o.maxZ && maxZ > o.minZ;
+    }
+    bool contains(const Vec3& p) const { return p.x >= minX && p.x < maxX && p.y >= minY && p.y < maxY && p.z >= minZ && p.z < maxZ; }
+    Vec3 center() const { return {(minX + maxX) / 2.0, (minY + maxY) / 2.0, (minZ + maxZ) / 2.0}; }
+    // AABB.clip(from, to): where the segment first enters the box (nothing if it starts inside).
+    std::optional<Vec3> clip(const Vec3& from, const Vec3& to) const {
+        double scale = 1.0, dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+        bool hit = false;
+        auto clipPoint = [&](double da, double db, double dc, double point, double minB, double maxB, double minC, double maxC, double a, double b, double c) {
+            double s = (point - a) / da, pb = b + s * db, pc = c + s * dc;
+            if (0.0 < s && s < scale && minB - 1.0E-7 < pb && pb < maxB + 1.0E-7 && minC - 1.0E-7 < pc && pc < maxC + 1.0E-7) scale = s, hit = true;
+        };
+        if (dx > 1.0E-7) clipPoint(dx, dy, dz, minX, minY, maxY, minZ, maxZ, from.x, from.y, from.z);
+        else if (dx < -1.0E-7) clipPoint(dx, dy, dz, maxX, minY, maxY, minZ, maxZ, from.x, from.y, from.z);
+        if (dy > 1.0E-7) clipPoint(dy, dz, dx, minY, minZ, maxZ, minX, maxX, from.y, from.z, from.x);
+        else if (dy < -1.0E-7) clipPoint(dy, dz, dx, maxY, minZ, maxZ, minX, maxX, from.y, from.z, from.x);
+        if (dz > 1.0E-7) clipPoint(dz, dx, dy, minZ, minX, maxX, minY, maxY, from.z, from.x, from.y);
+        else if (dz < -1.0E-7) clipPoint(dz, dx, dy, maxZ, minX, maxX, minY, maxY, from.z, from.x, from.y);
+        if (!hit) return std::nullopt;
+        return Vec3{from.x + scale * dx, from.y + scale * dy, from.z + scale * dz};
+    }
+    // AABB.distanceToSqr(Vec3): from the point to the nearest point of the box (0 inside).
+    double distanceToSqr(double x, double y, double z) const {
+        double dx = std::max(std::max(minX - x, x - maxX), 0.0);
+        double dy = std::max(std::max(minY - y, y - maxY), 0.0);
+        double dz = std::max(std::max(minZ - z, z - maxZ), 0.0);
+        return dx * dx + dy * dy + dz * dz;
     }
 };
 

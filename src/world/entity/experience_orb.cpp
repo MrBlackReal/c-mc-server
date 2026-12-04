@@ -66,9 +66,9 @@ void ExperienceOrb::award(ServerLevel& level, double x, double y, double z, int 
     }
 }
 
-bool ExperienceOrb::hurt(ServerLevel& level, std::string_view type, float amount) {
-    (void)level, (void)type;
-    if (removed) return false; // (isInvulnerableToBase)
+bool ExperienceOrb::hurt(ServerLevel& /*level*/, const DamageSource& source, float amount) {
+    if (isInvulnerableToBase(source)) return false;
+    syncVelocity = true; // markHurt
     health = static_cast<int>(health - amount);
     if (health <= 0) removed = true;
     return true;
@@ -105,7 +105,7 @@ void ExperienceOrb::tick(ServerLevel& level) {
     applyEffectsFromBlocks(level, fromX, fromY, fromZ);
     if (removed) return;
     float friction = kAirDrag;
-    if (onGround) friction *= blocks::behaviour(blocks::blockOf(level.getBlockState(onPos(0.999999f)))).friction;
+    if (onGround) friction *= blocks::behaviour(blocks::blockOf(level.getBlockState(blockPosBelowThatAffectsMyMovement(level)))).friction;
     vx *= friction, vy *= friction, vz *= friction;
     if (verticalCollisionBelow && fallSpeed < -kGravity) vy = -fallSpeed * 0.4;
     if (++age >= kLifetime) removed = true;

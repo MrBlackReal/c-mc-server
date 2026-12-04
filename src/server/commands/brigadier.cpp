@@ -65,9 +65,9 @@ std::optional<int64_t> parseJavaLong(std::string_view s) {
     return v;
 }
 
-Component number(int64_t v) { return Component::literal(std::to_string(v)); }
-Component number(float v) { return Component::literal(nbt::javaFloatString(v)); }
-Component number(double v) { return Component::literal(nbt::javaDoubleString(v)); }
+Component number(int32_t v) { return Component::ofInt(v); }
+Component number(float v) { return Component::ofFloat(v); }
+Component number(double v) { return Component::ofDouble(v); }
 
 // ---------------------------------------------------------------- exceptions
 

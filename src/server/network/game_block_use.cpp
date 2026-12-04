@@ -85,26 +85,26 @@ Direction facingOf(BlockStateId s) { return direction::byName(bs::getValue(s, "f
 } // namespace
 
 nbt::Compound* ServerGamePacketListener::blockEntityAt(BlockPos pos, std::string_view type) {
-    LevelChunk* chunk = player_.level().getChunkIfLoaded({pos.x >> 4, pos.z >> 4});
+    LevelChunk* chunk = player_->level().getChunkIfLoaded({pos.x >> 4, pos.z >> 4});
     auto* be = chunk ? chunk->blockEntityAt(pos.x, pos.y, pos.z) : nullptr;
-    if (!be || bs::blockOf(player_.level().getBlockState(pos)) != be->blockAtLoad || be->tag.getString("id") != type) return nullptr;
+    if (!be || bs::blockOf(player_->level().getBlockState(pos)) != be->blockAtLoad || be->tag.getString("id") != type) return nullptr;
     chunk->dirty = true; // (callers change it)
     return &be->tag;
 }
 
 // Player.addItem, else drop it (Prediction.PREDICTED: the client already shows it).
 void ServerGamePacketListener::giveOrDrop(ItemStack stack) {
-    if (!player_.inventory.add(stack) && !stack.isEmpty()) player_.drop(std::move(stack), false);
+    if (!player_->inventory.add(stack) && !stack.isEmpty()) player_->drop(std::move(stack), false);
 }
 
 UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, BlockPos pos, BlockStateId state, Direction face, double hx,
                                                    double hitY, double hz) {
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     uint32_t block = bs::blockOf(state);
     const auto& beh = bs::behaviour(block);
     std::string_view itemClass = stack.isEmpty() ? std::string_view{} : stack.info().itemClass;
     auto consume = [&] { // ItemStack.consume
-        if (!player_.hasInfiniteMaterials()) {
+        if (!player_->hasInfiniteMaterials()) {
             stack.shrink(1);
             stack.clearIfEmpty();
         }
@@ -173,7 +173,7 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
         return UseResult::TryEmptyHand;
     }
     if (bs::isInstance(block, "CandleBlock")) {
-        if (stack.isEmpty() && canModifyWorld(player_.gameMode) && bs::getBool(state, "lit")) {
+        if (stack.isEmpty() && canModifyWorld(player_->gameMode) && bs::getBool(state, "lit")) {
             extinguish();
             return UseResult::Success;
         }
@@ -197,7 +197,7 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
         if (fill < 8 && !layers.empty()) {
             if (fill < 7) {
                 // ComposterBlock.addLayer: the compostable's layers provider decides how much it adds.
-                loot::BlockContext ctx{level, level.random(), state, pos, &stack, &player_, nullptr};
+                loot::BlockContext ctx{level, level.random(), state, pos, &stack, player_, nullptr};
                 int add = loot::contextInt(layers, ctx);
                 BlockStateId updated = state;
                 if (add > 0) {
@@ -217,8 +217,8 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
     if (bs::isInstance(block, "PumpkinBlock")) {
         static const int32_t kShears = itemId("minecraft:shears");
         if (stack.isEmpty() || stack.item != kShears) return UseResult::TryEmptyHand;
-        Direction dir = direction::axis(face) == Axis::Y ? direction::opposite(direction::fromYRot(player_.yRot)) : face;
-        loot::BlockContext ctx{level, level.random(), state, pos, &stack, &player_, nullptr};
+        Direction dir = direction::axis(face) == Axis::Y ? direction::opposite(direction::fromYRot(player_->yRot)) : face;
+        loot::BlockContext ctx{level, level.random(), state, pos, &stack, player_, nullptr};
         std::uniform_real_distribution<double> u(0.0, 1.0);
         for (ItemStack& seeds : loot::getRandomItems("minecraft:carve/pumpkin", ctx)) {
             double x = pos.x + 0.5 + direction::stepX(dir) * 0.65, y = pos.y + 0.1, z = pos.z + 0.5 + direction::stepZ(dir) * 0.65;
@@ -247,16 +247,16 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
         bool emptied = false;
         if (intValue(state, "honey_level") >= 5 && !stack.isEmpty()) {
             if (stack.item == kShears) { // BeehiveBlock.dropHoneycomb
-                loot::BlockContext ctx{level, level.random(), state, pos, &stack, &player_, blockEntityAt(pos, "minecraft:beehive")};
+                loot::BlockContext ctx{level, level.random(), state, pos, &stack, player_, blockEntityAt(pos, "minecraft:beehive")};
                 for (ItemStack& s : loot::getRandomItems("minecraft:harvest/beehive", ctx)) level.popResource(pos, std::move(s));
                 static const int32_t kShear = soundId("minecraft:block.beehive.shear");
-                level.playSound(-1, player_.x, player_.y, player_.z, kShear, ServerLevel::kSoundSourceBlocks, 1.0f, 1.0f);
+                level.playSound(-1, player_->x, player_->y, player_->z, kShear, ServerLevel::kSoundSourceBlocks, 1.0f, 1.0f);
                 hurtAndBreak(stack, 1, hand);
                 emptied = true;
             } else if (stack.item == kBottle) {
                 stack.shrink(1); // (in creative too)
                 static const int32_t kFill = soundId("minecraft:item.bottle.fill");
-                level.playSound(player_.id(), player_.x, player_.y, player_.z, kFill, ServerLevel::kSoundSourceBlocks, 1.0f, 1.0f);
+                level.playSound(player_->id(), player_->x, player_->y, player_->z, kFill, ServerLevel::kSoundSourceBlocks, 1.0f, 1.0f);
                 ItemStack honey(itemId("minecraft:honey_bottle"), 1);
                 if (stack.isEmpty()) stack = honey;
                 else giveOrDrop(honey);
@@ -346,7 +346,7 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
             consume();
             return UseResult::Success;
         }
-        const ItemStack& offhand = player_.inventory.equipment(EquipmentSlot::OffHand);
+        const ItemStack& offhand = player_->inventory.equipment(EquipmentSlot::OffHand);
         if (hand == 0 && !offhand.isEmpty() && offhand.item == kGlowstone && charges < 4) return UseResult::Pass;
         return UseResult::TryEmptyHand;
     }
@@ -387,18 +387,18 @@ UseResult ServerGamePacketListener::useItemOnBlock(ItemStack& stack, int hand, B
 // CauldronInteractions: buckets, bottles and washing dyed items, banners and shulker boxes.
 UseResult ServerGamePacketListener::useItemOnCauldron(ItemStack& stack, int hand, BlockPos pos, BlockStateId state) {
     if (stack.isEmpty()) return UseResult::TryEmptyHand;
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     uint32_t block = bs::blockOf(state);
     std::string_view item = items::name(stack.item);
     auto sound = [&](std::string_view name) { level.playBlockSound(-1, pos, soundId(name), 1.0f, 1.0f); };
     // ItemUtils.createFilledResult: the used item becomes `result` (in creative the result is only
     // added, once, unless `limitCreativeStackSize` is false).
     auto fill = [&](ItemStack result, bool limitCreativeStackSize = true) {
-        if (limitCreativeStackSize && player_.hasInfiniteMaterials()) {
-            if (player_.inventory.findSlotMatchingItem(result) == -1) player_.inventory.add(result);
+        if (limitCreativeStackSize && player_->hasInfiniteMaterials()) {
+            if (player_->inventory.findSlotMatchingItem(result) == -1) player_->inventory.add(result);
             return;
         }
-        if (!player_.hasInfiniteMaterials()) stack.shrink(1);
+        if (!player_->hasInfiniteMaterials()) stack.shrink(1);
         if (stack.isEmpty()) stack = std::move(result);
         else giveOrDrop(std::move(result));
     };
@@ -506,7 +506,7 @@ UseResult ServerGamePacketListener::useItemOnCauldron(ItemStack& stack, int hand
 // Block.getMenuProvider + ServerPlayer.openMenu for the blocks with a container menu. Returns
 // false if the block has none (or it's blocked right now).
 bool ServerGamePacketListener::openBlockMenu(BlockPos pos, BlockStateId state) {
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     uint32_t block = bs::blockOf(state);
     auto menuId = [](std::string_view name) { return registries::id("minecraft:menu", name).value_or(0); };
     // The block entity's custom name, else the default title.
@@ -520,8 +520,8 @@ bool ServerGamePacketListener::openBlockMenu(BlockPos pos, BlockStateId state) {
         return Component::translatable(std::string(fallback)).toNbt();
     };
     auto grid = [&](ContainerGridMenu::Kind kind, std::string_view menu, std::shared_ptr<Container> container, nbt::Tag name) {
-        int id = player_.nextContainerId();
-        player_.openMenu(std::make_unique<ContainerGridMenu>(kind, menuId(menu), id, player_, std::move(container)), menuId(menu), name);
+        int id = player_->nextContainerId();
+        player_->openMenu(std::make_unique<ContainerGridMenu>(kind, menuId(menu), id, *player_, std::move(container)), menuId(menu), name);
         return true;
     };
     auto conductorAbove = [&](BlockPos at) { return (bs::flags(level.getBlockState(at.above())) & bs::kRedstoneConductor) != 0; };
@@ -569,10 +569,10 @@ bool ServerGamePacketListener::openBlockMenu(BlockPos pos, BlockStateId state) {
         return grid(ContainerGridMenu::Kind::ShulkerBox, "minecraft:shulker_box", c, title(pos, "container.shulkerBox"));
     }
     if (bs::isInstance(block, "EnderChestBlock")) {
-        if (conductorAbove(pos) || player_.gameMode == GameType::Spectator) return false;
+        if (conductorAbove(pos) || player_->gameMode == GameType::Spectator) return false;
         auto lid = level.blockEntityContainer(pos); // (only the lid: the items are the player's)
         if (!lid) return false;
-        return grid(ContainerGridMenu::Kind::Chest, "minecraft:generic_9x3", std::make_shared<EnderChestContainer>(player_.enderChest, lid),
+        return grid(ContainerGridMenu::Kind::Chest, "minecraft:generic_9x3", std::make_shared<EnderChestContainer>(player_->enderChest, lid),
                     Component::translatable("container.enderchest").toNbt());
     }
     if (bs::isInstance(block, "HopperBlock")) {
@@ -587,26 +587,26 @@ bool ServerGamePacketListener::openBlockMenu(BlockPos pos, BlockStateId state) {
     // Workstations: the menu owns its input slots (ContainerLevelAccess menus).
     auto open = [&](std::unique_ptr<AbstractContainerMenu> menu, nbt::Tag name) {
         int type = menu->menuType;
-        player_.openMenu(std::move(menu), type, std::move(name));
+        player_->openMenu(std::move(menu), type, std::move(name));
         return true;
     };
     auto translatable = [](const char* key) { return Component::translatable(key).toNbt(); };
     if (bs::isInstance(block, "FletchingTableBlock")) return false; // (a CraftingTableBlock without a menu)
     if (bs::isInstance(block, "SmithingTableBlock"))
-        return open(std::make_unique<SmithingMenu>(player_.nextContainerId(), player_, pos), translatable("container.upgrade"));
+        return open(std::make_unique<SmithingMenu>(player_->nextContainerId(), *player_, pos), translatable("container.upgrade"));
     if (bs::isInstance(block, "StonecutterBlock"))
-        return open(std::make_unique<StonecutterMenu>(player_.nextContainerId(), player_, pos), translatable("container.stonecutter"));
+        return open(std::make_unique<StonecutterMenu>(player_->nextContainerId(), *player_, pos), translatable("container.stonecutter"));
     if (bs::isInstance(block, "GrindstoneBlock"))
-        return open(std::make_unique<GrindstoneMenu>(player_.nextContainerId(), player_, pos), translatable("container.grindstone_title"));
+        return open(std::make_unique<GrindstoneMenu>(player_->nextContainerId(), *player_, pos), translatable("container.grindstone_title"));
     if (bs::isInstance(block, "AnvilBlock"))
-        return open(std::make_unique<AnvilMenu>(player_.nextContainerId(), player_, pos), translatable("container.repair"));
+        return open(std::make_unique<AnvilMenu>(player_->nextContainerId(), *player_, pos), translatable("container.repair"));
     if (bs::isInstance(block, "LoomBlock"))
-        return open(std::make_unique<LoomMenu>(player_.nextContainerId(), player_, pos), translatable("container.loom"));
+        return open(std::make_unique<LoomMenu>(player_->nextContainerId(), *player_, pos), translatable("container.loom"));
     if (bs::isInstance(block, "EnchantingTableBlock"))
-        return open(std::make_unique<EnchantmentMenu>(player_.nextContainerId(), player_, pos), title(pos, "container.enchant"));
+        return open(std::make_unique<EnchantmentMenu>(player_->nextContainerId(), *player_, pos), title(pos, "container.enchant"));
     if (bs::isInstance(block, "CraftingTableBlock")) {
-        int id = player_.nextContainerId();
-        player_.openMenu(std::make_unique<CraftingMenu>(id, player_, pos), menuId("minecraft:crafting"), Component::translatable("container.crafting").toNbt());
+        int id = player_->nextContainerId();
+        player_->openMenu(std::make_unique<CraftingMenu>(id, *player_, pos), menuId("minecraft:crafting"), Component::translatable("container.crafting").toNbt());
         return true;
     }
     if (bs::isInstance(block, "AbstractFurnaceBlock")) {
@@ -614,32 +614,32 @@ bool ServerGamePacketListener::openBlockMenu(BlockPos pos, BlockStateId state) {
         if (!c) return false;
         std::string_view kind = c->type == "minecraft:smoker" ? "smoker" : c->type == "minecraft:blast_furnace" ? "blast_furnace" : "furnace";
         int type = menuId("minecraft:" + std::string(kind));
-        int id = player_.nextContainerId();
-        player_.openMenu(std::make_unique<FurnaceMenu>(type, id, player_, c), type, title(pos, "container." + std::string(kind)));
+        int id = player_->nextContainerId();
+        player_->openMenu(std::make_unique<FurnaceMenu>(type, id, *player_, c), type, title(pos, "container." + std::string(kind)));
         return true;
     }
     if (bs::isInstance(block, "BrewingStandBlock")) {
         auto c = level.blockEntityContainer(pos);
-        return c && open(std::make_unique<BrewingStandMenu>(player_.nextContainerId(), player_, c), title(pos, "container.brewing"));
+        return c && open(std::make_unique<BrewingStandMenu>(player_->nextContainerId(), *player_, c), title(pos, "container.brewing"));
     }
     if (bs::isInstance(block, "CrafterBlock")) {
         auto c = level.blockEntityContainer(pos);
-        return c && open(std::make_unique<CrafterMenu>(player_.nextContainerId(), player_, c), title(pos, "container.crafter"));
+        return c && open(std::make_unique<CrafterMenu>(player_->nextContainerId(), *player_, c), title(pos, "container.crafter"));
     }
     if (bs::isInstance(block, "BeaconBlock")) {
         if (!blockEntityAt(pos, "minecraft:beacon")) return false;
-        return open(std::make_unique<BeaconMenu>(player_.nextContainerId(), player_, pos), title(pos, "container.beacon"));
+        return open(std::make_unique<BeaconMenu>(player_->nextContainerId(), *player_, pos), title(pos, "container.beacon"));
     }
     if (bs::isInstance(block, "LecternBlock")) {
         if (!bs::getBool(state, "has_book") || !blockEntityAt(pos, "minecraft:lectern")) return false;
-        return open(std::make_unique<LecternMenu>(player_.nextContainerId(), player_, pos), translatable("container.lectern"));
+        return open(std::make_unique<LecternMenu>(player_->nextContainerId(), *player_, pos), translatable("container.lectern"));
     }
     // TODO: cartography tables (they need maps).
     return false;
 }
 
 UseResult ServerGamePacketListener::useBlockWithoutItem(BlockPos pos, BlockStateId state, Direction face, double hx, double hy, double hz) {
-    ServerLevel& level = player_.level();
+    ServerLevel& level = player_->level();
     uint32_t block = bs::blockOf(state);
     const auto& beh = bs::behaviour(block);
     std::uniform_real_distribution<float> uf(0.0f, 1.0f);
@@ -665,11 +665,10 @@ UseResult ServerGamePacketListener::useBlockWithoutItem(BlockPos pos, BlockState
         return UseResult::Success;
     }
 
-    // CakeBlock.eat: Player.canEat(false) holds for invulnerable (creative) players or a food
-    // level below 20. We don't model hunger yet, so survival players are always full.
-    // TODO: FoodData (hunger, saturation, exhaustion) - then survival players can eat too.
+    // CakeBlock.eat: a slice for a hungry (or creative) player.
     auto eat = [&](BlockStateId cake) {
-        if (player_.gameMode != GameType::Creative) return UseResult::Pass;
+        if (!player_->canEat(false)) return UseResult::Pass;
+        player_->foodData.eat(2, 0.1f);
         int bites = intValue(cake, "bites");
         if (bites < 6) level.setBlock(pos, bs::setValue(cake, "bites", std::to_string(bites + 1)));
         else level.setBlock(pos, bs::defaultState(gen::block::AIR));
@@ -696,7 +695,7 @@ UseResult ServerGamePacketListener::useBlockWithoutItem(BlockPos pos, BlockState
 
     // Block.dropFromBlockInteractLootTable + popResource
     auto harvest = [&](std::string_view table) {
-        loot::BlockContext ctx{level, level.random(), state, pos, nullptr, &player_, nullptr};
+        loot::BlockContext ctx{level, level.random(), state, pos, nullptr, player_, nullptr};
         for (ItemStack& s : loot::getRandomItems(table, ctx)) level.popResource(pos, std::move(s));
     };
     if (bs::isInstance(block, "SweetBerryBushBlock")) {
@@ -763,7 +762,7 @@ UseResult ServerGamePacketListener::useBlockWithoutItem(BlockPos pos, BlockState
         return UseResult::Pass;
     }
 
-    if (block_behaviour::useWithoutItem(level, pos, state, player_.yRot, player_.id(), canModifyWorld(player_.gameMode))) return UseResult::Success;
+    if (block_behaviour::useWithoutItem(level, pos, state, player_->yRot, player_->id(), canModifyWorld(player_->gameMode))) return UseResult::Success;
     return UseResult::Pass;
 }
 

@@ -15,6 +15,7 @@
 #include "server/commands/brigadier.hpp"
 #include "server/commands/command_source.hpp"
 #include "server/players/user_lists.hpp"
+#include "world/item/item_stack.hpp"
 #include "world/level/block/block_state.hpp"
 
 namespace mc {
@@ -108,6 +109,13 @@ public:
 
 private:
     std::string registry_;
+};
+
+// CompoundTagArgument: an SNBT compound (nbt::Compound).
+class CompoundTagArgument : public ArgumentType {
+public:
+    std::any parse(StringReader& reader, const CommandSourceStack&) const override;
+    std::string_view parserId() const override { return "minecraft:nbt_compound_tag"; }
 };
 
 // TimeArgument: ticks, with d/s/t units.
@@ -306,6 +314,31 @@ class BlockPredicateArgument : public ArgumentType {
 public:
     std::any parse(StringReader& reader, const CommandSourceStack&) const override;
     std::string_view parserId() const override { return "minecraft:block_predicate"; }
+};
+
+// ItemInput: an item and a component patch ("apple[max_stack_size=4,!food]").
+struct ItemInput {
+    int32_t item = 0;
+    std::vector<std::pair<std::string, std::optional<nbt::Tag>>> components; // empty value: removed
+    // createItemStack: the stack, validated (overstacked, damageable and stackable).
+    ItemStack createItemStack(int count) const;
+};
+
+// ItemArgument (ItemParser): an item id, then optionally [component=SNBT,!component,...].
+class ItemArgument : public ArgumentType {
+public:
+    std::any parse(StringReader& reader, const CommandSourceStack&) const override;
+    std::string_view parserId() const override { return "minecraft:item_stack"; }
+};
+
+// ItemPredicateArgument (ComponentPredicateParser's packrat grammar): an item, "#tag" or "*", then
+// optionally [conditions]: ","-separated, each "|"-separated alternatives of (optionally "!")
+// component=SNBT, component, or predicate~SNBT. Errors follow the grammar's longest-parse rule.
+using ItemTest = std::function<bool(const ItemStack&)>;
+class ItemPredicateArgument : public ArgumentType {
+public:
+    std::any parse(StringReader& reader, const CommandSourceStack&) const override;
+    std::string_view parserId() const override { return "minecraft:item_predicate"; }
 };
 
 } // namespace mc::commands
